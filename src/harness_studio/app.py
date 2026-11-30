@@ -1,4 +1,4 @@
-"""Local-only server for the visual harness editor. No build or package install."""
+"""Local-only server for the visual harness editor."""
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -6,16 +6,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 import webbrowser
 
-from domain import CHOICES, EFFECTS, OPS, SAMPLE, SKILL, SUMS, TYPES
-from examples import example
-from chat_types import STUDIO_TOOLS, agent_options
-from local_chat import Workspace, chat_graph, open_chat_graph
-from kernel import Error
 from little_agent.graph import ChatGraph
-from store import KERNEL, Store
-from slides import pptx_bytes
 
-ROOT = Path(__file__).resolve().parent
+from .chat_types import STUDIO_TOOLS, agent_options
+from .domain import CHOICES, EFFECTS, OPS, SAMPLE, SKILL, SUMS, TYPES
+from .examples import example
+from .kernel import Error
+from .local_chat import Workspace, chat_graph, open_chat_graph
+from .slides import pptx_bytes
+from .store import KERNEL, Store
+
+PACKAGE_DIR = Path(__file__).resolve().parent
 
 
 class App(BaseHTTPRequestHandler):
@@ -79,7 +80,7 @@ class App(BaseHTTPRequestHandler):
                 return self.send_data(pptx_bytes(state["value"]["value"]),
                                       "application/vnd.openxmlformats-officedocument.presentationml.presentation")
             except ImportError:
-                return self.json({"error":"PPTX出力には python -m pip install python-pptx が必要です"}, 400)
+                return self.json({"error":"PPTX出力には python-pptx が必要です。uv run --extra pptx harness-studio --open で起動できます。"}, 400)
             except Error as exc:
                 return self.json({"error":str(exc)}, 400)
         if path.startswith("/api/run/"):
@@ -92,7 +93,7 @@ class App(BaseHTTPRequestHandler):
         if path not in files:
             return self.json({"error":"not found"},404)
         name, mime = files[path]
-        self.send_data((ROOT / "static" / name).read_bytes(), mime + "; charset=utf-8")
+        self.send_data((PACKAGE_DIR / "static" / name).read_bytes(), mime + "; charset=utf-8")
 
     def do_POST(self):
         origin = self.headers.get("Origin")
@@ -155,15 +156,28 @@ class App(BaseHTTPRequestHandler):
             self.json({"error":str(exc)},400)
 
 
+def default_workspace():
+    root = Path.cwd() / "demo_workspace"
+    if not root.exists():
+        root.mkdir(exist_ok=True)
+        sample = (PACKAGE_DIR / "demo_workspace" / "meeting.md").read_bytes()
+        try:
+            with (root / "meeting.md").open("xb") as file:
+                file.write(sample)
+        except FileExistsError:
+            pass
+    return root
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--db", type=Path, default=ROOT / "studio.sqlite3")
-    parser.add_argument("--workspace", type=Path, default=ROOT / "demo_workspace")
+    parser.add_argument("--db", type=Path, default=Path("studio.sqlite3"))
+    parser.add_argument("--workspace", type=Path)
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), App)
-    server.workspace = Workspace(args.workspace)
+    server.workspace = Workspace(args.workspace if args.workspace is not None else default_workspace())
     server.store = Store(args.db, server.workspace.effect)
     url = f"http://127.0.0.1:{server.server_port}"
     print(url, flush=True)
@@ -175,7 +189,3 @@ def main():
         pass
     finally:
         server.server_close()
-
-
-if __name__ == "__main__":
-    main()

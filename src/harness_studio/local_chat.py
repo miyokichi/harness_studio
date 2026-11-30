@@ -10,9 +10,9 @@ from little_agent.llm import LocalRuleClient, OpenAICompatibleChatClient
 from little_agent.skills.loader import SkillLoader
 from little_agent.tools import ToolContext
 
-from adapters import dispatch
-from chat_types import CHAT_EFFECTS, agent_options
-from examples import chain, graph, node
+from .adapters import dispatch
+from .chat_types import CHAT_EFFECTS, agent_options
+from .examples import chain, graph, node
 
 
 def agent_graph():

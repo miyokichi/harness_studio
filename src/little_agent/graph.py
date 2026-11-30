@@ -6,9 +6,9 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
-from chat_types import CHAT_EFFECTS, agent_options
-from domain import EFFECTS, OPS, SUMS, TYPES
-from kernel import Error, Kernel
+from harness_studio.chat_types import CHAT_EFFECTS, agent_options
+from harness_studio.domain import EFFECTS, OPS, SUMS, TYPES
+from harness_studio.kernel import Error, Kernel
 from little_agent.agent import Agent, RunResult, _Execution
 from little_agent.messages import Message, tool_image_message
 from little_agent.tools import ReadFileTool, ToolContext

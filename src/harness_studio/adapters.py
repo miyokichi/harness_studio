@@ -6,7 +6,7 @@ import tempfile
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from domain import SKILL, tagged
+from .domain import SKILL, tagged
 
 ROOT = Path(__file__).resolve().parent
 

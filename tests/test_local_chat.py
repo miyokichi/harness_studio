@@ -7,15 +7,15 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
-from examples import chain, node
+from harness_studio.examples import chain, node
+from harness_studio.local_chat import Workspace, chat_graph, open_chat_graph
+from harness_studio.store import Store
 from little_agent.agent import Agent
 from little_agent.config import AgentConfig
 from little_agent.graph import ChatGraph
 from little_agent.session import ChatSession
 from little_agent.skills.loader import SkillLoader
 from little_agent.tools import ListDirTool, ToolRegistry, ToolResult
-from local_chat import Workspace, chat_graph, open_chat_graph
-from store import Store
 
 
 class ChatTests(unittest.TestCase):
@@ -61,7 +61,7 @@ class ChatTests(unittest.TestCase):
             self.assertIn("回答は箇条書きで。", messages[0].content)
             self.assertEqual(tools.names(), ["read_file"])
             return {"tool_calls": calls}
-        with patch("local_chat.LocalRuleClient.complete", side_effect=model_step):
+        with patch("harness_studio.local_chat.LocalRuleClient.complete", side_effect=model_step):
             run = self.store.start(doc, {"message": "一覧"}, self.settings)
         events = run["state"]["events"]
         self.assertEqual([e["op"] for e in events], ["ReadAttachment", "AgentPrepare", "AgentModel", "AgentTool", "AgentTool"])

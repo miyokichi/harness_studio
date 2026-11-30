@@ -1,6 +1,8 @@
 """A unary typed control-flow graph machine. State and stack contain only JSON."""
+from dataclasses import dataclass
 from hashlib import sha256
 import json
+from typing import Any, Callable
 
 
 class Error(ValueError):
@@ -9,6 +11,43 @@ class Error(ValueError):
 
 def digest(obj):
     return sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+# Ephemeral results of interpretation. Only the machine state is checkpointed.
+@dataclass(frozen=True)
+class CallFunction:
+    name: str
+    function: Callable
+    result_type: str
+
+
+@dataclass(frozen=True)
+class EnterGraph:
+    bundle: str
+    graph: str
+    entry: str
+    scope: list
+    argument: Any
+    program: dict | None = None
+
+
+@dataclass(frozen=True)
+class TakeBranch:
+    target: str
+    payload: Any
+
+
+@dataclass(frozen=True)
+class AwaitReply:
+    effect: str
+
+
+@dataclass(frozen=True)
+class ReturnValue:
+    caller_node: dict | None
+
+
+Transition = CallFunction | EnterGraph | TakeBranch | AwaitReply | ReturnValue
 
 
 class Kernel:
@@ -143,64 +182,91 @@ class Kernel:
     def advance(s, n, value):
         s.update(pc=n["edges"]["next"], value=[s["value"], value] if n.get("keep") else value)
 
+    @staticmethod
+    def current_node(doc, programs, location):
+        graphs = programs.get(location["bundle"], doc)["graphs"]
+        return graphs[location["graph"]]["nodes"][location["pc"]]
+
     def reply(self, doc, s, answer):
         p = s["pending"]
         if not self.matches(self.effects[p["op"]][1], answer):
             raise Error("回答が要求の型に合いません")
-        n = s["programs"].get(s["bundle"], doc)["graphs"][s["graph"]]["nodes"][s["pc"]]
+        n = self.current_node(doc, s["programs"], s)
         s["events"].append(dict(p, answer=answer))
         self.advance(s, n, answer)
         s.pop("pending")
         s.update(status="running")
 
+    def interpret(self, doc, s, node) -> Transition:
+        """Resolve this instruction and its input without running it or changing state."""
+        op, ref = node["op"], node.get("ref")
+        value = s["value"]
+        if op == "Return":
+            caller = self.current_node(doc, s["programs"], s["stack"][-1]) if s["stack"] else None
+            return ReturnValue(caller)
+        if op == "Case":
+            return TakeBranch(node["edges"][value["tag"]], value["value"])
+
+        bundle, scope, target = s["bundle"], s["scope"], ref
+        program = None
+        if op == "Apply":
+            if ref in self.ops:
+                _, result_type, function = self.ops[ref]
+                return CallFunction(ref, function, result_type)
+            if ref == "@plan":
+                program, value = value
+                self.validate(program, self.external | set(node.get("needs", [])))
+                bundle, target = digest(program), program["main"]
+        elif op == "Perform":
+            for index in reversed(range(len(scope))):
+                effect, handler, handler_bundle = scope[index]
+                if effect == ref:
+                    target, bundle, scope = handler, handler_bundle, scope[:index]
+                    break
+            else:
+                return AwaitReply(ref)
+        elif op == "Handle":
+            scope = scope + [[node["effect"], node["handler"], bundle]]
+        else:
+            raise Error(f"unknown instruction {op}")
+
+        target_doc = program if program is not None else s["programs"].get(bundle, doc)
+        entry = target_doc["graphs"][target]["entry"]
+        return EnterGraph(bundle, target, entry, scope, value, program)
+
+    def execute(self, s, node, transition: Transition):
+        """Apply a resolved transition to the current checkpoint."""
+        match transition:
+            case CallFunction(name, function, result_type):
+                result = function(s["value"])
+                if not self.matches(result_type, result):
+                    raise Error(f"{name}: 関数の戻り値が型に合いません")
+                self.advance(s, node, result)
+            case EnterGraph():
+                if transition.program is not None:
+                    s["programs"][transition.bundle] = transition.program
+                s["stack"].append({k: s[k] for k in ("graph", "pc", "value", "scope", "bundle")})
+                s.update(bundle=transition.bundle, graph=transition.graph, pc=transition.entry,
+                         scope=transition.scope, value=transition.argument)
+            case TakeBranch(target, payload):
+                s.update(pc=target, value=payload)
+            case AwaitReply(effect):
+                s.update(status="waiting", pending={"op": effect, "input": s["value"],
+                         "step": s["steps"], "graph": s["graph"], "node": s["pc"]})
+            case ReturnValue(None):
+                s.update(status="done")
+            case ReturnValue(caller_node):
+                result = s["value"]
+                s.update(s["stack"].pop())
+                self.advance(s, caller_node, result)
+
     def drive(self, doc, s):
         while s["status"] == "running":
-            graphs = s["programs"].get(s["bundle"], doc)["graphs"]
-            name, pc, value = s["graph"], s["pc"], s["value"]
-            n = graphs[name]["nodes"][pc]
-            op, ref = n["op"], n.get("ref")
+            node = self.current_node(doc, s["programs"], s)
             s["steps"] += 1
             if s["steps"] > 512 or len(s["stack"]) > 40:
                 raise Error("実行ステップまたは呼び出し深さの上限に達しました")
-            s["trace"].append([name, pc])
-            if op == "Return":
-                if not s["stack"]:
-                    s.update(status="done")
-                    break
-                frame = s["stack"].pop()
-                s.update(frame)
-                caller = s["programs"].get(s["bundle"], doc)["graphs"]
-                self.advance(s, caller[s["graph"]]["nodes"][s["pc"]], value)
-            elif op == "Case":
-                s.update(pc=n["edges"][value["tag"]], value=value["value"])
-            elif op == "Apply" and ref in self.ops:
-                _, t, f = self.ops[ref]
-                result = f(value)
-                if not self.matches(t, result):
-                    raise Error(f"{ref}: 関数の戻り値が型に合いません")
-                self.advance(s, n, result)
-            else:
-                scope = s["scope"]
-                bundle = s["bundle"]
-                if op == "Apply" and ref == "@plan":
-                    program, value = value
-                    self.validate(program, self.external | set(n.get("needs", [])))
-                    bundle = digest(program)
-                    s["programs"][bundle] = program
-                    target, new_scope = program["main"], scope
-                elif op == "Perform":
-                    binding = next((i for i in reversed(range(len(scope))) if scope[i][0] == ref), None)
-                    if binding is None:
-                        s.update(status="waiting", pending={"op": ref, "input": value,
-                                                           "step": s["steps"], "graph": name, "node": pc})
-                        break
-                    target, bundle = scope[binding][1:]
-                    new_scope = scope[:binding]
-                else:
-                    target, new_scope = ref, scope
-                    if op == "Handle":
-                        new_scope = scope + [[n["effect"], n["handler"], bundle]]
-                s["stack"].append({k: s[k] for k in ("graph", "pc", "value", "scope", "bundle")})
-                target_graph = s["programs"].get(bundle, doc)["graphs"][target]
-                s.update(bundle=bundle, graph=target, pc=target_graph["entry"], scope=new_scope, value=value)
+            s["trace"].append([s["graph"], s["pc"]])
+            transition = self.interpret(doc, s, node)
+            self.execute(s, node, transition)
         return s

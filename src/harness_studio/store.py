@@ -1,23 +1,27 @@
 """Each reply consumes a durable request and commits the next checkpoint atomically."""
 import hashlib
+from importlib.resources import files
 import json
-from pathlib import Path
 import sqlite3
 import uuid
 import time
 from contextlib import contextmanager
 
-from adapters import dispatch
-from chat_types import agent_options
-from domain import EFFECTS, OPS, TYPES, SUMS
-from kernel import Error, Kernel, digest
+from .adapters import dispatch
+from .chat_types import agent_options
+from .domain import EFFECTS, OPS, TYPES, SUMS
+from .kernel import Error, Kernel, digest
 
 KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, set(EFFECTS) - {"Judge"})
-ROOT = Path(__file__).resolve().parent
-BUILD = hashlib.sha256(b"".join((ROOT / name).read_bytes() for name in
-                       ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py", "chat_types.py",
-                        "little_agent/agent.py", "little_agent/graph.py", "little_agent/llm.py",
-                        "little_agent/messages.py", "little_agent/tools/base.py", "lean/Contracts.lean"))).hexdigest()
+BUILD = hashlib.sha256(b"".join(
+    files(package).joinpath(name).read_bytes()
+    for package, names in (
+        (__package__, ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py", "chat_types.py")),
+        ("little_agent", ("agent.py", "graph.py", "llm.py", "messages.py", "tools/base.py")),
+        (__package__, ("lean/Contracts.lean",)),
+    )
+    for name in names
+)).hexdigest()
 
 
 class Store:

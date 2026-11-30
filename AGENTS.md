@@ -4,6 +4,8 @@
 
 ## 設計と実装の対応
 
+以下の Studio 実装は `src/harness_studio/` にある。同梱のエージェントは `src/little_agent/`、テストは `tests/` にある。
+
 - kernel.py は型付きグラフの評価器。Apply、Case、Perform、Handle と出口 Return を扱う。Apply はデータとして受け取った手順も検査して実行する。
 - examples.py は編集可能な初期グラフ。domain.py はPPTデモの型・制約・純粋関数。新しい判断方針を試す場合は、まず既存の操作を配線して表現できるか確かめる。
 - store.py はSQLiteへの保存、要求IDとステップの照合、記録再生を担当する。回答待ちの継続は、その実行が開始した時点のグラフとスコープを使う。修復後に検証を再実行する経路はグラフが決める。
@@ -12,7 +14,7 @@
 
 ## 再開方法
 
-このファイルと同じフォルダで python -m unittest -v を実行する。Windowsでは py -m unittest -v、UIは py app.py --open。実験操作と接続設定は README.md に記載した。
+このファイルと同じフォルダで `uv sync --locked` を実行する。テストは `uv run --locked python -m unittest -v`、UIは `uv run harness-studio --open`。pip を使う場合の手順と実験操作・接続設定は README.md に記載した。
 
 代表的な動作確認は、判断ハンドラを「モデル → 人に確認」にし、模擬応答の形式違反で回答待ちにすること。再起動後に履歴から Split を返すと、原稿が2枚に分割され再検証を通る。「記録を再生」で外部を呼ばず同じ結果が得られる。
 

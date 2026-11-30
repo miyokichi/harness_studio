@@ -2,7 +2,7 @@
 <link rel="stylesheet" href="/style.css">
 <body class="editor">
 <header><h1>Harness Studio</h1><span id="status" role="status"></span><nav><a href="/">チャットへ</a><button id="check">配線を検査</button><button id="save">保存</button><button id="run" class="primary">▶ 実行</button></nav></header>
-<main><aside><h2>グラフ</h2><div id="graphs"></div><button id="newGraph">＋ グラフ</button><h2>実行履歴</h2><div id="history"></div></aside>
+<main><aside><h2>グラフ</h2><div id="graphs"></div><button id="newGraph">＋ グラフ</button><details><summary>ノード定義</summary><button id="newDefinition">＋ 定義</button><div id="nodeDefinitions"></div></details><h2>実行履歴</h2><div id="history"></div></aside>
 <section class="workspace"><div class="bar"><div><strong id="title"></strong><small id="sig"></small></div><div class="bar-actions"><button id="add">＋ ノード</button><button id="toggleProperties" aria-controls="properties" aria-expanded="false">設定・結果</button><button id="exportGraph" hidden>CLI 用に書き出す</button></div></div>
 <div id="view" tabindex="0" role="region" aria-label="グラフキャンバス"><div id="board"><svg id="wires" aria-hidden="true"></svg><div id="nodes"></div></div></div>
 <footer id="hint">出力端子 → 入力端子の順にクリックして接続</footer>
@@ -22,5 +22,5 @@
 <div id="result" hidden>未実行</div></div></aside>
 </section></main>
 <div id="contextMenu" class="context-menu" role="menu" aria-label="キャンバスの操作" hidden></div>
-<dialog id="creator"><form method="dialog"><h2 id="dialogTitle"></h2><div id="fields"></div><div class="actions"><button value="cancel">閉じる</button><button id="create" value="default" class="primary">追加</button></div></form></dialog>
+<dialog id="creator" aria-labelledby="dialogTitle"><form method="dialog"><h2 id="dialogTitle"></h2><div id="fields"></div><p id="creatorError" role="status"></p><div class="actions"><button value="cancel">閉じる</button><button id="create" value="default" class="primary">追加</button></div></form></dialog>
 <script src="/ui.js"></script></body></html>

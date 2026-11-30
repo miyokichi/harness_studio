@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harness-studio"
+version = "0.1.0"
+description = "Local visual editor for typed harness graphs"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+pptx = ["python-pptx"]
+
+[project.scripts]
+harness-studio = "harness_studio.app:main"
+little-agent = "little_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+harness_studio = ["static/*.html", "static/*.css", "static/*.js", "lean/*.lean", "lean-toolchain", "demo_workspace/*.md"]
+little_agent = ["LICENSE", "builtin_skills/*/SKILL.md", "builtin_skills/*/tools.json", "builtin_skills/*/scripts/*.py"]

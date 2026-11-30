@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from adapters import dispatch
-from domain import SAMPLE, SKILL, fits
-from examples import example, node
-from kernel import Error
-from store import Store, KERNEL
+from harness_studio.adapters import dispatch
+from harness_studio.domain import SAMPLE, SKILL, fits
+from harness_studio.examples import example, node
+from harness_studio.kernel import Error
+from harness_studio.store import Store, KERNEL
 
 
 class StudioTests(unittest.TestCase):
@@ -30,6 +30,22 @@ class StudioTests(unittest.TestCase):
         r = self.run_policy("fixed_policy")
         self.assertEqual(r["state"]["value"]["value"]["pages"], [[0,1],[2,3]])
         self.assertEqual(self.store.replay(r["id"])["events"], 0)
+
+    def test_interpret_defers_function_and_state_changes_until_execution(self):
+        self.doc["main"] = "fixed_policy"
+        state = KERNEL.initial(self.doc, SAMPLE)
+        before = copy.deepcopy(state)
+        instruction = KERNEL.current_node(self.doc, state["programs"], state)
+        arg, result, original = KERNEL.ops["fixed"]
+        function = Mock(wraps=original)
+        with patch.dict(KERNEL.ops, fixed=(arg, result, function)):
+            transition = KERNEL.interpret(self.doc, state, instruction)
+            function.assert_not_called()
+            self.assertEqual(state, before)
+            KERNEL.execute(state, instruction, transition)
+        function.assert_called_once_with(SAMPLE)
+        self.assertEqual(state["value"], "Split")
+        self.assertEqual(state["pc"], instruction["edges"]["next"])
 
     def test_human_survives_restart_and_double_reply(self):
         r = self.run_policy("ask_policy")
@@ -108,10 +124,10 @@ class StudioTests(unittest.TestCase):
         self.assertFalse(r["state"]["events"])
 
     def test_optional_adapters(self):
-        with patch("adapters.post", return_value={"choices":[{"message":{"content":"raw"}}]}) as post:
+        with patch("harness_studio.adapters.post", return_value={"choices":[{"message":{"content":"raw"}}]}) as post:
             self.assertEqual(dispatch("Model","ctx","rid",{"model":"local","skill":"my skill"}),"raw")
             self.assertIn("my skill",post.call_args.args[1]["messages"][0]["content"])
-        with patch("adapters.post", return_value={"results":[{"text":"prior"}]}) as post:
+        with patch("harness_studio.adapters.post", return_value={"results":[{"text":"prior"}]}) as post:
             self.assertIn("prior", dispatch("Recall",SAMPLE,"rid",{}))
             dispatch("Retain",{"tag":"stopped","value":"test"},"rid",{})
             self.assertEqual(post.call_args.args[1]["items"][0]["document_id"],"rid")

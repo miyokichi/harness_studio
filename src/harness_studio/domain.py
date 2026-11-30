@@ -55,7 +55,7 @@ def parse_model(pair):
 
 
 # Nominal types have JSON validators. Sums and products are checked recursively.
-from chat_types import CHAT_EFFECTS, agent_state, chat_input, tool_queue
+from .chat_types import CHAT_EFFECTS, agent_state, chat_input, tool_queue
 
 TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue,
          "Turn": chat_input, "AttachedTurn": lambda v: chat_input(v) and isinstance(v.get("attachment"), str), "Draft": valid_draft, "Checked": lambda d: valid_draft(d) and fits(d),
