@@ -1,0 +1,206 @@
+"""A unary typed control-flow graph machine. State and stack contain only JSON."""
+from hashlib import sha256
+import json
+
+
+class Error(ValueError):
+    pass
+
+
+def digest(obj):
+    return sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+class Kernel:
+    def __init__(self, ops, effects, types, sums, external):
+        self.ops, self.effects = ops, effects
+        self.types, self.sums, self.external = types, sums, set(external)
+
+    @staticmethod
+    def pair(a, b):
+        return ("(" + a + ")" if "*" in a else a) + "*" + b
+
+    def known(self, t):
+        if not isinstance(t, str) or not t:
+            return False
+        if t in self.types or t in self.sums:
+            return True
+        if t.startswith("Plan<") and t.endswith(">") and "*" not in t:
+            items = t[5:-1].split(",")
+            return len(items) == 2 and all(x in self.types or x in self.sums for x in items)
+        parts = self.parts(t)
+        return bool(parts and all(self.known(x) for x in parts))
+
+    @staticmethod
+    def parts(t):
+        depth = 0
+        for i, ch in enumerate(t):
+            if ch == "*" and depth == 0:
+                left = t[:i]
+                return (left[1:-1] if left.startswith("(") and left.endswith(")") else left, t[i+1:])
+            depth += (ch == "(") - (ch == ")")
+        return None
+
+    def matches(self, t, v):
+        if self.parts(t):
+            a, b = self.parts(t)
+            return isinstance(v, list) and len(v) == 2 and self.matches(a, v[0]) and self.matches(b, v[1])
+        if t.startswith("Plan<"):
+            try:
+                main = v["graphs"][v["main"]]
+                return t == f"Plan<{main['in']},{main['out']}>"
+            except (KeyError, TypeError):
+                return False
+        if t in self.sums:
+            return (isinstance(v, dict) and v.get("tag") in self.sums[t] and "value" in v
+                    and self.matches(self.sums[t][v["tag"]], v["value"]))
+        return t in self.types and self.types[t](v)
+
+    def ports(self, n, graphs, g):
+        op, ref = n["op"], n.get("ref")
+        if op == "Return":
+            return g["out"], {}
+        if op == "Case":
+            return ref, self.sums[ref]
+        if op == "Perform":
+            a, b = self.effects[ref]
+        elif op == "Apply" and ref == "@plan":
+            arg, b = n["arg"], n["result"]
+            if arg not in (self.types | self.sums) or b not in (self.types | self.sums):
+                raise Error("動的手順の入出力型が不正です")
+            a = self.pair(f"Plan<{arg},{b}>", arg)
+        elif op == "Apply" and ref in self.ops:
+            a, b = self.ops[ref][:2]
+        elif op in ("Apply", "Handle"):
+            a, b = graphs[ref]["in"], graphs[ref]["out"]
+            if op == "Handle":
+                h = graphs[n["handler"]]
+                if (h["in"], h["out"]) != self.effects[n["effect"]]:
+                    raise Error("ハンドラの入出力型が要求と一致しません")
+        else:
+            raise Error(f"unknown instruction {op}")
+        return a, {"next": self.pair(a, b) if n.get("keep") else b}
+
+    def validate(self, doc, permitted=None):
+        try:
+            graphs = doc["graphs"]
+            if not graphs or set(graphs) & self.ops.keys():
+                raise Error("グラフ名が不正です")
+            for name, g in graphs.items():
+                if not self.known(g["in"]) or not self.known(g["out"]):
+                    raise Error(f"{name}: 未登録の型です")
+                nodes = g["nodes"]
+                if g["entry"] not in nodes:
+                    raise Error(f"{name}: 開始ノードを指定してください")
+                ports = {i: self.ports(n, graphs, g) for i, n in nodes.items()}
+                if ports[g["entry"]][0] != g["in"]:
+                    raise Error(f"{name}: 開始端子の型が違います")
+                for i, (_, outputs) in ports.items():
+                    edges = nodes[i].get("edges", {})
+                    if set(edges) != set(outputs):
+                        raise Error(f"{name}/{i}: 出力端子の配線を確認してください")
+                    for label, target in edges.items():
+                        if target not in ports or ports[target][0] != outputs[label]:
+                            raise Error(f"{name}/{i}.{label}: {outputs[label]} を受ける端子が必要です")
+            # Infer unhandled effects as a least fixed point over graph calls.
+            required = {k: set() for k in graphs}
+            while True:
+                changed = False
+                for name, g in graphs.items():
+                    found = set()
+                    for n in g["nodes"].values():
+                        op, ref = n["op"], n.get("ref")
+                        if op == "Perform":
+                            found.add(ref)
+                        elif op == "Apply" and ref == "@plan":
+                            found.update(n.get("needs", []))
+                        elif op == "Handle":
+                            found |= required[ref] - {n["effect"]}
+                            found |= required[n["handler"]]
+                        elif op == "Apply" and ref in graphs:
+                            found |= required[ref]
+                    if found - required[name]:
+                        required[name] |= found
+                        changed = True
+                if not changed:
+                    break
+            missing = required[doc["main"]] - (self.external if permitted is None else set(permitted))
+            if missing:
+                raise Error(f"未処理の要求: {', '.join(sorted(missing))}")
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise Error(f"グラフ定義が不正です: {exc}") from exc
+
+    def initial(self, doc, value):
+        self.validate(doc)
+        name = doc["main"]
+        g = doc["graphs"][name]
+        if not self.matches(g["in"], value):
+            raise Error("入力データの型が違います")
+        return {"graph": name, "pc": g["entry"], "value": value, "stack": [], "scope": [],
+                "bundle":"root", "programs":{}, "steps": 0, "status": "running", "events": [], "trace": []}
+
+    @staticmethod
+    def advance(s, n, value):
+        s.update(pc=n["edges"]["next"], value=[s["value"], value] if n.get("keep") else value)
+
+    def reply(self, doc, s, answer):
+        p = s["pending"]
+        if not self.matches(self.effects[p["op"]][1], answer):
+            raise Error("回答が要求の型に合いません")
+        n = s["programs"].get(s["bundle"], doc)["graphs"][s["graph"]]["nodes"][s["pc"]]
+        s["events"].append(dict(p, answer=answer))
+        self.advance(s, n, answer)
+        s.pop("pending")
+        s.update(status="running")
+
+    def drive(self, doc, s):
+        while s["status"] == "running":
+            graphs = s["programs"].get(s["bundle"], doc)["graphs"]
+            name, pc, value = s["graph"], s["pc"], s["value"]
+            n = graphs[name]["nodes"][pc]
+            op, ref = n["op"], n.get("ref")
+            s["steps"] += 1
+            if s["steps"] > 512 or len(s["stack"]) > 40:
+                raise Error("実行ステップまたは呼び出し深さの上限に達しました")
+            s["trace"].append([name, pc])
+            if op == "Return":
+                if not s["stack"]:
+                    s.update(status="done")
+                    break
+                frame = s["stack"].pop()
+                s.update(frame)
+                caller = s["programs"].get(s["bundle"], doc)["graphs"]
+                self.advance(s, caller[s["graph"]]["nodes"][s["pc"]], value)
+            elif op == "Case":
+                s.update(pc=n["edges"][value["tag"]], value=value["value"])
+            elif op == "Apply" and ref in self.ops:
+                _, t, f = self.ops[ref]
+                result = f(value)
+                if not self.matches(t, result):
+                    raise Error(f"{ref}: 関数の戻り値が型に合いません")
+                self.advance(s, n, result)
+            else:
+                scope = s["scope"]
+                bundle = s["bundle"]
+                if op == "Apply" and ref == "@plan":
+                    program, value = value
+                    self.validate(program, self.external | set(n.get("needs", [])))
+                    bundle = digest(program)
+                    s["programs"][bundle] = program
+                    target, new_scope = program["main"], scope
+                elif op == "Perform":
+                    binding = next((i for i in reversed(range(len(scope))) if scope[i][0] == ref), None)
+                    if binding is None:
+                        s.update(status="waiting", pending={"op": ref, "input": value,
+                                                           "step": s["steps"], "graph": name, "node": pc})
+                        break
+                    target, bundle = scope[binding][1:]
+                    new_scope = scope[:binding]
+                else:
+                    target, new_scope = ref, scope
+                    if op == "Handle":
+                        new_scope = scope + [[n["effect"], n["handler"], bundle]]
+                s["stack"].append({k: s[k] for k in ("graph", "pc", "value", "scope", "bundle")})
+                target_graph = s["programs"].get(bundle, doc)["graphs"][target]
+                s.update(bundle=bundle, graph=target, pc=target_graph["entry"], scope=new_scope, value=value)
+        return s

@@ -1,0 +1,26 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Harness Studio</title>
+<link rel="stylesheet" href="/style.css">
+<body class="editor">
+<header><h1>Harness Studio</h1><span id="status" role="status"></span><nav><a href="/">チャットへ</a><button id="check">配線を検査</button><button id="save">保存</button><button id="run" class="primary">▶ 実行</button></nav></header>
+<main><aside><h2>グラフ</h2><div id="graphs"></div><button id="newGraph">＋ グラフ</button><h2>実行履歴</h2><div id="history"></div></aside>
+<section class="workspace"><div class="bar"><div><strong id="title"></strong><small id="sig"></small></div><div class="bar-actions"><button id="add">＋ ノード</button><button id="toggleProperties" aria-controls="properties" aria-expanded="false">設定・結果</button></div></div>
+<div id="view" tabindex="0" role="region" aria-label="グラフキャンバス"><div id="board"><svg id="wires" aria-hidden="true"></svg><div id="nodes"></div></div></div>
+<footer id="hint">出力端子 → 入力端子の順にクリックして接続</footer>
+<aside id="properties" class="properties" role="dialog" aria-label="設定・結果" hidden>
+<div class="properties-bar">
+<div class="properties-switch" role="group" aria-label="表示する内容">
+<button type="button" data-properties="inspector" aria-controls="inspector" aria-pressed="true">ノード設定</button>
+<button type="button" data-properties="executionSettings" aria-controls="executionSettings" aria-pressed="false">実行設定</button>
+<button type="button" data-properties="result" aria-controls="result" aria-pressed="false">実行結果</button>
+</div>
+<button type="button" id="closeProperties" aria-label="設定・結果を閉じる" title="閉じる（Esc）">×</button>
+</div>
+<div id="propertiesBody" class="properties-body">
+<div id="inspector"></div><div id="executionSettings" hidden>
+<label>開始グラフ<select id="mainGraph"></select></label><label>モデル応答<select id="model"><option value="fixture-invalid">模擬 · 形式違反</option><option value="fixture-valid">模擬 · Split</option><option value="local">ローカルLLM</option></select></label>
+<label>Skill<textarea id="skill" rows="3"></textarea></label><label>入力 JSON<textarea id="input" rows="6"></textarea></label><button id="asPlan">現在の手順を入力に渡す</button></div>
+<div id="result" hidden>未実行</div></div></aside>
+</section></main>
+<div id="contextMenu" class="context-menu" role="menu" aria-label="キャンバスの操作" hidden></div>
+<dialog id="creator"><form method="dialog"><h2 id="dialogTitle"></h2><div id="fields"></div><div class="actions"><button value="cancel">閉じる</button><button id="create" value="default" class="primary">追加</button></div></form></dialog>
+<script src="/ui.js"></script></body></html>
