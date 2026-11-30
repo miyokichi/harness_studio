@@ -16,7 +16,8 @@ KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, set(EFFECTS) - {"Judge"})
 ROOT = Path(__file__).resolve().parent
 BUILD = hashlib.sha256(b"".join((ROOT / name).read_bytes() for name in
                        ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py", "chat_types.py",
-                        "little_agent/agent.py", "little_agent/llm.py", "lean/Contracts.lean"))).hexdigest()
+                        "little_agent/agent.py", "little_agent/graph.py", "little_agent/llm.py",
+                        "little_agent/messages.py", "little_agent/tools/base.py", "lean/Contracts.lean"))).hexdigest()
 
 
 class Store:

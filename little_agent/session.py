@@ -23,6 +23,7 @@ from little_agent.agent import Agent, StructuredOutputError
 from little_agent.messages import Message
 
 if TYPE_CHECKING:
+    from little_agent.graph import ChatGraph
     from little_agent.memory.store import MemoryStore
 
 
@@ -34,8 +35,9 @@ class ChatSession:
     little the final answer does not already carry.
     """
 
-    def __init__(self, agent: Agent) -> None:
+    def __init__(self, agent: Agent, graph: ChatGraph | None = None) -> None:
         self.agent = agent
+        self.graph = graph
         self.history: list[Message] = []
         # How much of the transcript the last reflection saw, so ``learn`` is a
         # no-op when nothing has been said since.
@@ -58,10 +60,16 @@ class ChatSession:
     def send(self, text: str) -> str:
         """Run one turn and return the answer, recording both sides."""
 
-        try:
-            result = self.agent.run(text, history=self.history)
-        except StructuredOutputError as exc:
-            return f"Structured output error: {exc}"
+        if self.graph is None:
+            try:
+                result = self.agent.run(text, history=self.history)
+            except StructuredOutputError as exc:
+                return f"Structured output error: {exc}"
+        else:
+            try:
+                result = self.graph.run(self.agent, text, self.history)
+            except (OSError, ValueError, RuntimeError) as exc:
+                return f"Graph execution failed: {exc}"
         answer = result.text
         self.history.append(Message(role="user", content=text))
         self.history.append(Message(role="assistant", content=answer))

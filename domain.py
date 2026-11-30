@@ -55,7 +55,7 @@ def parse_model(pair):
 
 
 # Nominal types have JSON validators. Sums and products are checked recursively.
-from chat_types import agent_state, chat_input, tool_queue
+from chat_types import CHAT_EFFECTS, agent_state, chat_input, tool_queue
 
 TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue,
          "Turn": chat_input, "AttachedTurn": lambda v: chat_input(v) and isinstance(v.get("attachment"), str), "Draft": valid_draft, "Checked": lambda d: valid_draft(d) and fits(d),
@@ -83,8 +83,6 @@ OPS = {
     "prompt": ("Draft", "Text", lambda d: json.dumps(d, ensure_ascii=False)),
     "remembered_prompt": ("Draft*Text", "Text", lambda p: json.dumps({"draft": p[0], "past_cases": p[1]}, ensure_ascii=False)),
 }
-EFFECTS = {"AgentPrepare": ("AttachedTurn", "AgentStart"), "AgentModel": ("AgentState", "AgentReply"),
-           "AgentTool": ("ToolQueue", "AfterTool"),
-           "ReadAttachment": ("Turn", "AttachedTurn"), "LittleAgent": ("AttachedTurn", "Text"), "Judge": ("Draft", "Decision"), "Human": ("Draft", "Decision"),
+EFFECTS = {**CHAT_EFFECTS, "LittleAgent": ("AttachedTurn", "Text"), "Judge": ("Draft", "Decision"), "Human": ("Draft", "Decision"),
            "Model": ("Text", "Text"), "Recall": ("Draft", "Text"),
            "Retain": ("Outcome", "Outcome"), "Lean": ("Draft", "Review")}

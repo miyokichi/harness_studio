@@ -33,7 +33,7 @@ from little_agent.control import StopController
 from little_agent.llm import LLMClient, LocalRuleClient, OpenAICompatibleChatClient
 from little_agent.logging import RunLogger, estimate_tokens
 from little_agent.memory.store import MemoryStore, NullMemoryStore
-from little_agent.messages import Message, text_content
+from little_agent.messages import Message, text_content, tool_image_message
 from little_agent.skills.loader import SkillLoader
 from little_agent.tools import default_tools
 from little_agent.tools.base import ToolContext, ToolRegistry
@@ -138,7 +138,8 @@ class Agent:
             return RunResult(final)
         return self._structured_result(final, output_schema)
 
-    def prepare_messages(self, instruction, context=None, output_schema=None, history=None) -> list[Message]:
+    def prepare_messages(self, instruction, context=None, output_schema=None, history=None, *,
+                         tool_names: set[str] | None = None) -> list[Message]:
         """Build the initial conversation for either execution frontend."""
         if self.mcp is not None and self.mcp.refresh():
             self._register_mcp_tools()
@@ -147,7 +148,8 @@ class Agent:
             self.logger.log_conversation("user_message", content=prompt)
 
         selected_skills = self.skills.select_for_text(prompt)
-        messages = [self._system_prompt(selected_skills, output_schema, conversational=bool(history))]
+        messages = [self._system_prompt(selected_skills, output_schema, conversational=bool(history),
+                                        tool_names=tool_names)]
         # A system message inside the caller's history would fight the one above.
         messages.extend(
             message for message in (history or ()) if message.role != "system"
@@ -155,8 +157,9 @@ class Agent:
         messages.append(Message(role="user", content=prompt))
         return messages
 
-    def model_step(self, messages: list[Message], step: int) -> Message:
-        response = self.llm.complete(self.config.model, messages, self.tools)
+    def model_step(self, messages: list[Message], step: int, *, tool_names: set[str] | None = None) -> Message:
+        tools = self.tools if tool_names is None else self.tools.restricted_to(tool_names)
+        response = self.llm.complete(self.config.model, messages, tools)
         calls = self._normalize_tool_calls(response.get("tool_calls", []))
         content = response.get("content", "").strip()
         if self.logger:
@@ -165,8 +168,8 @@ class Agent:
                                   model=self.config.model, step=step)
         return Message(role="assistant", content=content, tool_calls=calls)
 
-    def tool_step(self, call, execution=None):
-        output, images = self._run_tool(execution or _Execution(), call["name"], call["arguments"])
+    def tool_step(self, call, execution=None, *, tool_names: set[str] | None = None):
+        output, images = self._run_tool(execution or _Execution(), call["name"], call["arguments"], tool_names)
         return Message(role="tool", content=f"[{call['name']}]\n{output}", tool_call_id=call["id"]), images
 
     def _loop(self, execution: _Execution) -> str:
@@ -221,11 +224,7 @@ class Agent:
                 # Tool messages cannot carry images in the OpenAI chat format, so image
                 # outputs are forwarded in a follow-up user message after all tool replies.
                 if pending_images:
-                    blocks: list[dict[str, Any]] = []
-                    for name, uri in pending_images:
-                        blocks.append({"type": "text", "text": f"Image output from {name}:"})
-                        blocks.append({"type": "image_url", "image_url": {"url": uri}})
-                    messages.append(Message(role="user", content=blocks))
+                    messages.append(tool_image_message(pending_images))
             else:
                 final = f"Stopped after {self.config.max_tool_steps} tool step(s)."
         finally:
@@ -263,7 +262,9 @@ class Agent:
         selected_skills: list[Any],
         output_schema: dict[str, Any] | None = None,
         conversational: bool = False,
+        tool_names: set[str] | None = None,
     ) -> Message:
+        tools = self.tools if tool_names is None else self.tools.restricted_to(tool_names)
         skill_text = "\n\n".join(skill.as_prompt() for skill in selected_skills) or "(no matching skills)"
         opening = (
             "You are Little Agent. You are in a conversation: earlier turns are above, "
@@ -279,7 +280,7 @@ class Agent:
             f"Workspace: {self.config.workspace}\n\n"
             f"Readable paths: {_paths_text(self.config.readable_paths)}\n"
             f"Writable paths: {_paths_text(self.config.writable_paths)}\n\n"
-            f"Available tools:\n{self.tools.descriptions()}\n\n"
+            f"Available tools:\n{tools.descriptions()}\n\n"
             f"Relevant skills:\n{skill_text}"
         )
         # Empty for the null store, so this whole block vanishes without memory.
@@ -310,9 +311,9 @@ class Agent:
                 self._mcp_tool_names.append(tool.name)
 
     def _run_tool(
-        self, execution: _Execution, name: str, arguments: dict[str, Any]
+        self, execution: _Execution, name: str, arguments: dict[str, Any], tool_names: set[str] | None = None
     ) -> tuple[str, tuple[str, ...]]:
-        if name not in self.tools.names():
+        if (tool_names is not None and name not in tool_names) or name not in self.tools.names():
             if self.logger:
                 self.logger.log_tool("tool_unknown", tool=name, arguments=arguments)
             return f"Unknown tool: {name}", ()

@@ -3,7 +3,7 @@
 <body class="editor">
 <header><h1>Harness Studio</h1><span id="status" role="status"></span><nav><a href="/">チャットへ</a><button id="check">配線を検査</button><button id="save">保存</button><button id="run" class="primary">▶ 実行</button></nav></header>
 <main><aside><h2>グラフ</h2><div id="graphs"></div><button id="newGraph">＋ グラフ</button><h2>実行履歴</h2><div id="history"></div></aside>
-<section class="workspace"><div class="bar"><div><strong id="title"></strong><small id="sig"></small></div><div class="bar-actions"><button id="add">＋ ノード</button><button id="toggleProperties" aria-controls="properties" aria-expanded="false">設定・結果</button></div></div>
+<section class="workspace"><div class="bar"><div><strong id="title"></strong><small id="sig"></small></div><div class="bar-actions"><button id="add">＋ ノード</button><button id="toggleProperties" aria-controls="properties" aria-expanded="false">設定・結果</button><button id="exportGraph" hidden>CLI 用に書き出す</button></div></div>
 <div id="view" tabindex="0" role="region" aria-label="グラフキャンバス"><div id="board"><svg id="wires" aria-hidden="true"></svg><div id="nodes"></div></div></div>
 <footer id="hint">出力端子 → 入力端子の順にクリックして接続</footer>
 <aside id="properties" class="properties" role="dialog" aria-label="設定・結果" hidden>

@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from little_agent import agents
 from little_agent.a2a import serve as a2a_serve
@@ -30,6 +31,9 @@ from little_agent.factory import build_agent
 from little_agent.mcp import server as mcp_server
 from little_agent.memory.store import FileMemoryStore, MemoryStore, NullMemoryStore
 from little_agent.session import ChatSession
+
+if TYPE_CHECKING:
+    from little_agent.graph import ChatGraph
 
 
 def _make_confirm(stop_hotkey: str):
@@ -93,7 +97,7 @@ def build_memory_store(config: AgentConfig, enabled: bool) -> MemoryStore:
     return FileMemoryStore.from_config(config) if enabled else NullMemoryStore()
 
 
-def chat(args: argparse.Namespace) -> None:
+def chat(args: argparse.Namespace, graph: ChatGraph | None = None) -> None:
     """Run the interactive chat loop until the user leaves."""
 
     config = AgentConfig.from_env()
@@ -105,7 +109,7 @@ def chat(args: argparse.Namespace) -> None:
 
     profile = _select_profile_at_launch(config, args.agent)
     agent = build_agent(config, profile, confirm, stop, memory=memory)
-    session = ChatSession(agent)
+    session = ChatSession(agent, graph=graph)
     registry = CommandRegistry(config.commands_dir, config.global_commands_dir)
     ctx = CommandContext(session=session, registry=registry, active_agent=profile.name)
 
@@ -126,6 +130,8 @@ def chat(args: argparse.Namespace) -> None:
     print(f"Workspace: {config.workspace}")
     print(f"Skills: {describe_skill_library(config)}")
     print(f"Active agent: {ctx.active_agent}")
+    if graph is not None:
+        print(f"Graph: {args.graph}")
     print(f"Memory: {memory.describe()}")
     if agent.mcp is not None:
         print(f"MCP: {agent.mcp.describe()}")
@@ -174,6 +180,7 @@ def _repl(ctx: CommandContext) -> None:
 
 def _add_chat_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--agent", help="Name of the agent profile to run (under agents/).")
+    parser.add_argument("--graph", type=Path, help="Run a chat graph exported from Harness Studio.")
     parser.add_argument(
         "--no-memory",
         action="store_true",
@@ -220,14 +227,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.command == "serve-a2a":
         a2a_serve.run(args)
         return
     if args.command == "serve-mcp":
         mcp_server.run(args)
         return
-    chat(args)
+    graph = None
+    if args.graph is not None:
+        from little_agent.graph import ChatGraph
+
+        try:
+            graph = ChatGraph.load(args.graph)
+        except (OSError, ValueError) as exc:
+            parser.error(f"--graph {args.graph}: {exc}")
+    chat(args, graph=graph)
 
 
 def _shutdown() -> None:

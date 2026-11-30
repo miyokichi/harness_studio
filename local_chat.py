@@ -1,18 +1,17 @@
 """Editable chat graphs and the little_agent operations behind their nodes."""
 import os
 import tempfile
-from dataclasses import asdict
 from pathlib import Path
 
 from little_agent.agent import Agent
 from little_agent.config import AgentConfig
+from little_agent.graph import ChatEffects, read_attachment, turn_prompt
 from little_agent.llm import LocalRuleClient, OpenAICompatibleChatClient
-from little_agent.messages import Message
 from little_agent.skills.loader import SkillLoader
-from little_agent.tools import ReadFileTool, ToolContext
+from little_agent.tools import ToolContext
 
 from adapters import dispatch
-from chat_types import agent_options
+from chat_types import CHAT_EFFECTS, agent_options
 from examples import chain, graph, node
 
 
@@ -64,18 +63,12 @@ class Workspace:
         self.context = ToolContext(self.root)
 
     def effect(self, op, value, request_id, settings):
-        if op not in ("ReadAttachment", "LittleAgent", "AgentPrepare", "AgentModel", "AgentTool"):
+        if op not in CHAT_EFFECTS and op != "LittleAgent":
             return dispatch(op, value, request_id, settings)
         if settings.get("workspace") != str(self.root):
             raise ValueError("この実行を開始した作業フォルダで開いてください")
         if op == "ReadAttachment":
-            content = ""
-            if value.get("file"):
-                result = ReadFileTool().run(self.context, path=value["file"])
-                if not result.ok:
-                    raise ValueError(result.content)
-                content = result.content
-            return dict(value, attachment=content)
+            return read_attachment(value, self.context)
         model = os.getenv("LLM_MODEL", "local-model")
         base = os.getenv("LLM_BASE_URL", "http://127.0.0.1:8080/v1")
         key = os.getenv("LLM_API_KEY", "local")
@@ -89,41 +82,15 @@ class Workspace:
         else:
             raise ValueError("モデル設定が不正です")
         agent = Agent(config, SkillLoader([]), llm=client, core_tools=set(options["tools"]))
-        if op in ("AgentPrepare", "LittleAgent"):
+        if op == "LittleAgent":
             if mode == "demo" and value.get("file"):
-                preview = value["attachment"]
-                return preview if op == "LittleAgent" else {"tag": "preview", "value": preview}
-            instruction = "list workspace" if mode == "demo" else value["message"]
-            context = {"file": value["file"], "text": value["attachment"]} if value.get("file") else None
-            history = [Message(role=m["role"], content=m["content"]) for m in value.get("history", [])]
-            if op == "LittleAgent":
-                result = agent.run(instruction, context=context, history=history)
-                if result.text.startswith("LLM request failed:"):
-                    raise ValueError(result.text)
-                return result.text
-            messages = agent.prepare_messages(instruction, context, history=history)
-            if options["instructions"]:
-                messages[0].content += "\n\n" + options["instructions"]
-            return {"tag": "model", "value": {"step": 0, "messages": [asdict(m) for m in messages]}}
-
-        if op == "AgentModel":
-            step = value["step"] + 1
-            if step > config.max_tool_steps:
-                raise ValueError("モデル呼び出しの上限に達しました")
-            reply = agent.model_step([Message(**m) for m in value["messages"]], step)
-            if not reply.tool_calls:
-                return {"tag": "answer", "value": reply.content or "(no response)"}
-            return {"tag": "tools", "value": {"step": step, "calls": reply.tool_calls,
-                    "messages": [*value["messages"], asdict(reply)]}}
-
-        call, *remaining = value["calls"]
-        reply, _ = agent.tool_step(call)
-        state = {"step": value["step"], "messages": [*value["messages"], asdict(reply)]}
-        if remaining:
-            return {"tag": "more", "value": dict(state, calls=remaining)}
-        if state["step"] >= config.max_tool_steps:
-            return {"tag": "limit", "value": f"Stopped after {config.max_tool_steps} tool step(s)."}
-        return {"tag": "model", "value": state}
+                return value["attachment"]
+            instruction, context, history = turn_prompt(value, mode == "demo")
+            result = agent.run(instruction, context=context, history=history)
+            if result.text.startswith("LLM request failed:"):
+                raise ValueError(result.text)
+            return result.text
+        return ChatEffects(agent, options, demo=mode == "demo").dispatch(op, value)
 
     def save_answer(self, name, answer):
         if not isinstance(name, str) or not name.strip() or Path(name).is_absolute():

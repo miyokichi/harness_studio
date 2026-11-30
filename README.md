@@ -42,6 +42,20 @@ py app.py --open
 
 little_agent は `miyokichi/little_agent` のコミット `c56d8fb3a89ef3cdd6049abdf6db01b5fe872483` を同梱。ライセンスは `little_agent/LICENSE`。本アプリが使う機能はエージェントの1ターン・モデル接続・ファイル参照。元のCLI・A2Aサーバーを別途立ち上げる必要はない。
 
+### 編集したグラフを little-agent で使う
+
+1. Studio で「little-agent を編集」を開き、グラフを編集する。
+2. キャンバス上部の「CLI 用に書き出す」で、編集中のグラフを `little-agent.graph.json` としてダウンロードする。
+3. このリポジトリのフォルダで同梱の little-agent CLI を実行する。ファイルのパスはダウンロード先に合わせる。
+
+```powershell
+py -m little_agent chat --graph .\little-agent.graph.json
+```
+
+CLI で入力する各メッセージについて、グラフがプロンプト組み立て、モデル呼び出し、ツール実行、終了までの順序を決める。モデル接続や作業フォルダは通常の little-agent CLI の設定を使う。`--agent プロファイル名` を付けると、そのプロファイルを使って実行できる。
+
+CLI の Skill ライブラリと MCP 設定も、通常の little-agent CLI と同じ場所に置く。既定では作業フォルダ内の `skills/` と `mcp.json` を使う。Skill のスクリプトツールや MCP ツールをモデルから呼ぶには、「プロンプトを組み立てる」の「CLI で許可する追加ツール」に、それぞれのツール名を1行ずつ入力して書き出す。MCP ツールの登録名はたとえば `mcp__docs__search`。実際に使えるのは、グラフで許可し、選んだ CLI プロファイルにも登録されているツール。確認が必要なツールは、CLI の設定に従って実行前に確認する。
+
 ## 既存のグラフで実験する
 
 チャット上部の「エディタ」メニューから「既存のグラフ」を開く。

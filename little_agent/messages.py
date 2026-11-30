@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Iterable
 from typing import Any, Literal
 
 
@@ -18,6 +19,15 @@ class Message:
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
+
+
+def tool_image_message(images: Iterable[tuple[str, str]]) -> Message:
+    """Forward images after the full batch of tool replies."""
+    blocks = []
+    for name, uri in images:
+        blocks.append({"type": "text", "text": f"Image output from {name}:"})
+        blocks.append({"type": "image_url", "image_url": {"url": uri}})
+    return Message(role="user", content=blocks)
 
 
 def text_content(content: Content) -> str:

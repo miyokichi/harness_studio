@@ -65,6 +65,12 @@ function agentSettings(panel){
     enabled.onchange=()=>{options.tools=enabled.checked?[...options.tools,tool]:options.tools.filter(t=>t!==tool);};
     field(panel,tool+" を許可",enabled);
   }
+  const cliTools=el("textarea");
+  cliTools.rows=3;
+  cliTools.placeholder="ツール名を1行ずつ入力";
+  cliTools.value=options.cli_tools.join("\n");
+  cliTools.oninput=()=>{options.cli_tools=cliTools.value.split(/\r?\n/).map(name=>name.trim()).filter(Boolean);};
+  field(panel,"CLI で許可する追加ツール",cliTools);
 }
 function sig(n) {
   const r=n.ref;
@@ -280,6 +286,17 @@ function dialog(isGraph){
   $("create").onclick=e=>{e.preventDefault();try{make();box.close();}catch(err){say(err.message,true);}};box.showModal();
 }
 async function refreshHistory(){const rows=await api("runs");$("history").replaceChildren(...rows.map(r=>btn(r.id.slice(0,7)+" · "+r.status,async()=>result(await api("run/"+r.id)))));}
+async function exportGraph(){
+  try{
+    const graph=await api("export-graph",{doc});
+    const json=JSON.stringify(graph,null,2)+"\n";
+    const url=URL.createObjectURL(new Blob([json],{type:"application/json"}));
+    const link=el("a");
+    link.href=url;link.download="little-agent.graph.json";link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    say("little-agent.graph.json を書き出しました");
+  }catch(error){say(error.message,true);}
+}
 function result(r){
   latest=r;const area=$("result"),s=r.state;area.replaceChildren(el("small",r.id.slice(0,8)+" · "+r.revision.slice(0,8)));
   if(s.status==="waiting"&&s.pending.op==="Human"){
@@ -318,6 +335,8 @@ async function init(){
   }
   selected=g().entry;
   if(chatEditor){
+    $("exportGraph").hidden=false;
+    $("exportGraph").onclick=exportGraph;
     $("asPlan").hidden=true;
     $("model").replaceChildren(new Option("動作デモ","demo"),new Option("ローカルLLM","local"));
     $("skill").closest("label").hidden=true;

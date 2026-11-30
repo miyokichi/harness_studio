@@ -113,6 +113,13 @@ class ToolRegistry:
     def names(self) -> list[str]:
         return sorted(self._tools)
 
+    def restricted_to(self, names: set[str]) -> ToolRegistry:
+        registry = ToolRegistry()
+        for name, tool in self._tools.items():
+            if name in names:
+                registry.register(tool)
+        return registry
+
     def descriptions(self) -> str:
         lines = []
         for tool in self._tools.values():

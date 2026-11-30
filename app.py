@@ -11,6 +11,7 @@ from examples import example
 from chat_types import STUDIO_TOOLS, agent_options
 from local_chat import Workspace, chat_graph, open_chat_graph
 from kernel import Error
+from little_agent.graph import ChatGraph
 from store import KERNEL, Store
 from slides import pptx_bytes
 
@@ -124,6 +125,9 @@ class App(BaseHTTPRequestHandler):
             elif path == "/api/export-answer":
                 run = self.chat_run(data["id"], completed=True)
                 result = {"file": self.server.workspace.save_answer(data["file"], run["state"]["value"])}
+            elif path == "/api/export-graph":
+                graph = ChatGraph(data["doc"])
+                result = dict(graph.doc, agent=graph.options)
             elif path in ("/api/save", "/api/check"):
                 KERNEL.validate(data["doc"])
                 chat = urlsplit(self.path).query == "chat"

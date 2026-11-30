@@ -5,9 +5,15 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from examples import chain, node
+from little_agent.agent import Agent
+from little_agent.config import AgentConfig
+from little_agent.graph import ChatGraph
+from little_agent.session import ChatSession
+from little_agent.skills.loader import SkillLoader
+from little_agent.tools import ListDirTool, ToolRegistry, ToolResult
 from local_chat import Workspace, chat_graph, open_chat_graph
 from store import Store
 
@@ -20,7 +26,7 @@ class ChatTests(unittest.TestCase):
         self.root.mkdir()
         self.workspace = Workspace(self.root)
         self.store = Store(Path(tmp.name) / "test.db", self.workspace.effect)
-        self.settings = {"workspace": str(self.root), "chat_model": "demo"}
+        self.settings = {"workspace": str(self.workspace.root), "chat_model": "demo"}
         (self.root / "メモ.md").write_text("決定：ローカル実行", encoding="utf-8")
 
     def run_chat(self, path, history=None):
@@ -66,6 +72,47 @@ class ChatTests(unittest.TestCase):
         for invalid in ({"tools": ["write_file"]}, {"max_steps": 0}):
             with self.assertRaises(ValueError):
                 self.store.start(dict(doc, agent=invalid), {"message": "一覧"}, self.settings)
+
+    def test_exported_graph_uses_active_profile_tools_and_confirmation(self):
+        doc = chat_graph()
+        doc["agent"]["tools"] = []
+        doc["agent"]["cli_tools"] = ["mcp__docs__search", "missing_tool"]
+        file = self.root / "little-agent.graph.json"
+        file.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        search = Mock(name="mcp_tool", spec=["name", "description", "parameters", "requires_confirmation", "run"])
+        search.name = "mcp__docs__search"
+        search.description = "Search the local test catalog."
+        search.parameters = {}
+        search.requires_confirmation = True
+        search.run.return_value = ToolResult(True, "検索結果", ("data:image/png;base64,eA==",))
+        mcp = Mock()
+        mcp.tools.return_value = [search]
+        mcp.refresh.return_value = False
+        mcp.sections.return_value = []
+        tools = ToolRegistry()
+        tools.register(ListDirTool())
+        llm = Mock()
+
+        def complete(model, messages, allowed):
+            self.assertEqual(allowed.names(), [search.name])
+            if messages[-1].role == "user" and isinstance(messages[-1].content, str):
+                return {"tool_calls": [{"id": str(i), "name": name}
+                                       for i, name in enumerate((search.name, "list_dir", "missing_tool"))]}
+            self.assertIn("検索結果", messages[-4].content)
+            self.assertIn("Unknown tool: list_dir", messages[-3].content)
+            self.assertIn("Unknown tool: missing_tool", messages[-2].content)
+            self.assertEqual(messages[-1].content[-1]["image_url"]["url"], "data:image/png;base64,eA==")
+            return {"content": "検索しました"}
+
+        llm.complete.side_effect = complete
+        confirm = Mock(return_value=True)
+        agent = Agent(AgentConfig("test", self.root, True, None, ""), SkillLoader([]),
+                      tools=tools, llm=llm, confirm=confirm, stop=Mock(triggered=False), mcp=mcp)
+        session = ChatSession(agent, graph=ChatGraph.load(file))
+        self.assertEqual(session.send("資料を検索"), "検索しました")
+        confirm.assert_called_once_with(search.name, {})
+        search.run.assert_called_once()
+        self.assertEqual([m.role for m in session.history], ["user", "assistant"])
 
     def test_export_never_replaces(self):
         self.workspace.save_answer("out/result.md", "回答")
