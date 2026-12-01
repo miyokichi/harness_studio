@@ -15,6 +15,7 @@ from .execution_views import (CONVERSATION_INPUTS, CONVERSATION_OUTPUTS, TURN_VI
                               conversation_input, conversation_view, run_conversation, run_project)
 from .kernel import Error
 from .local_chat import Workspace
+from .python_nodes import compile_script
 from .slides import pptx_bytes
 from .store import HUMAN_EFFECTS, KERNEL, Store
 
@@ -227,6 +228,9 @@ class App(BaseHTTPRequestHandler):
             elif path == "/api/export-graph":
                 doc = data["doc"]
                 result = dict(doc, agent=validate_cli_graph(doc))
+            elif path == "/api/check-python":
+                compile_script(data["source"])
+                result = {"ok": True}
             elif path in ("/api/save", "/api/check"):
                 doc = data["doc"]
                 KERNEL.validate(doc)

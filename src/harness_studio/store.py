@@ -11,12 +11,13 @@ from .adapters import dispatch
 from .chat_types import agent_options
 from .domain import EFFECTS, OPS, TYPES, SUMS
 from .kernel import Error, Kernel, digest
+from .python_nodes import PYTHON_EFFECT
 
 KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, set(EFFECTS) - {"Judge"})
 BUILD = hashlib.sha256(b"".join(
     files(__package__).joinpath(name).read_bytes()
     for name in ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py",
-                 "chat_graph.py", "chat_types.py", "agent_runtime.py", "lean/Contracts.lean")
+                 "chat_graph.py", "chat_types.py", "agent_runtime.py", "python_nodes.py", "lean/Contracts.lean")
 )).hexdigest()
 HUMAN_EFFECTS = {"Human", "AgentApproveTool"}
 
@@ -111,14 +112,18 @@ class Store:
                 settings = r["settings"]
                 if p["op"] == "AgentTool":
                     settings = dict(settings, _approved_tool=self.approved_tool(s["events"]))
-                answer = self.adapter(p["op"], p["input"], f"{rid}-{p['step']}", settings)
+                if p["op"] == PYTHON_EFFECT:
+                    answer = KERNEL.run_python(r["doc"], s, settings.get("workspace"))
+                else:
+                    answer = self.adapter(p["op"], p["input"], f"{rid}-{p['step']}", settings)
                 self.consume(rid, p["step"], answer, human=False, claim=claim)
             except Exception as exc:
                 with self.transaction() as db:
                     r = self.load(db, rid)
                     if r.get("claim") != claim:
                         return r
-                    r["state"].update(status="error", error=f"{p['op']}: {exc}")
+                    label = "Python" if p["op"] == PYTHON_EFFECT else p["op"]
+                    r["state"].update(status="error", error=f"{label}: {exc}")
                     self.save(db, r)
                 return r
 

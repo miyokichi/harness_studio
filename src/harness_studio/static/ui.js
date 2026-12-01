@@ -274,11 +274,12 @@ function resolveDefinition(definition) {
       input="ToolArguments";output="ToolRequest";
       break;
   }
+  const result=output;
   if(definition.output==="withInput"){
     instruction.keep=true;
     output=(input.includes("*")?"("+input+")":input)+"*"+output;
   }
-  return {instruction,input,outputs:{next:output}};
+  return {instruction,input,result,outputs:{next:output}};
 }
 function addDefinition(definition){
   const id="d"+crypto.randomUUID();
@@ -290,18 +291,20 @@ function loadDefinitions(graphs=Object.values(doc.graphs)){
   const existing=new Map(Object.entries(doc.node_definitions).map(([id,d])=>[JSON.stringify(d),id]));
   for(const graph of graphs){
     for(const [id,node] of Object.entries(graph.nodes)){
+      const placement={edges:node.edges,xy:node.xy};
+      if(Object.hasOwn(node,"python"))placement.python=node.python;
       const saved=doc.node_definitions[node.definition];
       const imported=definitionFromInstruction(node,graph);
       const fields=Object.entries(imported.interpretation);
       if(saved && saved.output===imported.output &&
          fields.every(([key,value])=>JSON.stringify(saved.interpretation[key])===JSON.stringify(value)) &&
          Object.keys(saved.interpretation).length===fields.length){
-        graph.nodes[id]={definition:node.definition,edges:node.edges,xy:node.xy};
+        graph.nodes[id]={...placement,definition:node.definition};
         continue;
       }
       const key=JSON.stringify(imported);
       if(!existing.has(key))existing.set(key,addDefinition(imported));
-      graph.nodes[id]={definition:existing.get(key),edges:node.edges,xy:node.xy};
+      graph.nodes[id]={...placement,definition:existing.get(key)};
     }
   }
 }
@@ -318,6 +321,7 @@ function runtimeDocument(forSave=false){
         throw Error(name+"/"+id+" の出力には "+graph.out+" 型が必要です");
       }
       nodes[id]={...instruction,edges:node.edges,xy:node.xy};
+      if(Object.hasOwn(node,"python"))nodes[id].python=node.python;
       if(forSave)nodes[id].definition=node.definition;
     }
     graphs[name]={...graph,nodes};
@@ -394,6 +398,7 @@ function openContextMenu(target, x, y){
     const i=doc.node_definitions[node.definition].interpretation;
     item("ノード設定",()=>showProperties("inspector",true));
     item("定義を編集",()=>definitionDialog(node.definition));
+    item("Python スクリプトを編集",()=>pythonDialog(node));
     if(i.source==="graph")item("サブグラフを開く",()=>openSubgraph(i.target));
     if(i.handler)item("ハンドラを開く",()=>openSubgraph(i.handler));
     item("開始点にする",setStartNode);
@@ -432,6 +437,7 @@ function draw() {
     head.setAttribute("aria-haspopup","menu");
     head.setAttribute("aria-controls","contextMenu");
     if(id===graph.entry)head.append(el("small","開始点"));
+    if(n.python)head.append(el("small","Python"));
     head.ondblclick=()=>{if(interpretation.source==="graph")openSubgraph(interpretation.target);};
     head.onpointerdown=e=>{
       if(e.button!==0)return;
@@ -544,6 +550,7 @@ function inspect(){
     draw();
   }));
   panel.append(btn("定義を編集",()=>definitionDialog(n.definition)));
+  panel.append(btn("Python スクリプトを編集",()=>pythonDialog(n)));
   panel.append(el("p","入力型 · "+typeName(input)));
   if(i.source==="exit")panel.append(el("p","グラフが返す型 · "+typeName(input)));
   if(i.source==="request" && i.target==="AgentPrepare")panel.append(btn("エージェント設定を開く",()=>showProperties("agentSettings",true)));
@@ -583,6 +590,36 @@ function creator(title, action){
     };
     box.showModal();
   }};
+}
+function pythonDialog(node){
+  const definition=doc.node_definitions[node.definition];
+  const {instruction,input,outputs,result}=resolveDefinition(definition);
+  const {area,show}=creator("Python スクリプトを編集","適用");
+  area.append(el("p",definition.name+" · 入力 "+input));
+  if(instruction.op==="Case" || instruction.op==="MatchText"){
+    const ports=Object.entries(outputs).map(([port,type])=>port+" → "+type).join(" ／ ");
+    area.append(el("p",'分岐を指定するには {"port": "端子ID", "value": 値} を返します。 '+ports));
+  }else{
+    area.append(el("p","置き換える結果の型 · "+(result ?? input)));
+  }
+  area.append(el("p","continue_with(value) を返すと、その値を入力にして元の処理へ進みます。"));
+  const code=el("textarea");code.className="python-source";code.rows=12;
+  code.spellcheck=false;code.autocapitalize="off";
+  code.value=node.python ?? "def run(value):\n    return continue_with(value)\n";
+  field(area,"Python スクリプト",code);
+  const remove=btn("スクリプトを外す",()=>{code.value="";code.focus();});
+  area.append(remove,el("small","「適用」でこのノードに反映し、画面上部の「保存」でプロジェクトに記録します。"));
+  show(async()=>{
+    const source=code.value;
+    if(source.trim()){
+      await api("check-python",{source});
+      node.python=source;
+    }else{
+      delete node.python;
+    }
+    draw();
+    say("Python スクリプトの変更を反映しました");
+  });
 }
 function interpretationPicker(value, change){
   const picker=el("select"), choices=[];

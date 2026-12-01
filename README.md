@@ -57,6 +57,20 @@ uv run harness-studio --open
 
 little_agent は `miyokichi/little_agent` のコミット `c56d8fb3a89ef3cdd6049abdf6db01b5fe872483` をベースに同梱している。Studio はそのプロファイル、モデル接続、Skill ローダー、ツール、メモリ、MCP・A2A の実装を使う。ライセンスは [src/little_agent/LICENSE](src/little_agent/LICENSE)。
 
+### ノードの Python スクリプトを編集する
+
+ノードを右クリックするか「ノード設定」を開き、「Python スクリプトを編集」を選ぶ。編集内容はその配置済みノードに適用される。「適用」で構文を確認し、「保存」でプロジェクトに記録する。
+
+```python
+def run(value):
+    # Text 型の入力から前後の空白を取り除いて元の処理に渡す
+    return continue_with(value.strip())
+```
+
+`continue_with(value)` は元の処理に同じ型の入力を渡す。処理を置き換えるには、ダイアログに表示される結果の型で値を返す。分岐ノードでは `{"port": "otherwise", "value": value}` のように、既存の端子IDとその端子に渡す値を返す。
+
+スクリプトは作業フォルダで Studio と同じユーザー権限で実行される。信頼できるコードを使う。実行結果は履歴に記録され、記録再生ではその結果が使われる。CLI に書き出したグラフにもスクリプトが含まれる。データとして動的に渡す手順には Python を含められない。
+
 ### Skill・MCP・ツールを使う
 
 「設定・結果 → エージェント」で `default` または作業フォルダの `agents/<名前>/agent.json` を選ぶ。`default` は同梱または設定済みの Skill ライブラリとツールを使う。対象を絞る場合は、Skill のフォルダ名、MCP のサーバー名、ツール名を指定する。環境変数で指定した既存の little-agent 設定も使える。
