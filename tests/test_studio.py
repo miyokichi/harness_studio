@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from harness_studio.adapters import dispatch
 from harness_studio.domain import SAMPLE, SKILL, fits
-from harness_studio.examples import example, node
+from harness_studio.examples import example, graph, node
 from harness_studio.kernel import Error
 from harness_studio.store import Store, KERNEL
 
@@ -33,6 +33,46 @@ class StudioTests(unittest.TestCase):
         r = self.run_policy("fixed_policy")
         self.assertEqual(r["state"]["value"]["value"]["pages"], [[0,1],[2,3]])
         self.assertEqual(self.store.replay(r["id"])["events"], 0)
+
+    def test_python_overrides_branch_and_return_without_rerunning_on_replay(self):
+        doc = {"main": "text", "graphs": {"text": graph("Text", "Text",
+            choose=dict(node("MatchText", hit="hit", otherwise="miss"), input="Text",
+                        rules=[{"label": "hit", "mode": "exact", "values": ["match"]}],
+                        python='def run(value):\n    return {"port": "hit", "value": value.upper()}\n'),
+            hit=dict(node("Return"), python='from pathlib import Path\n\n'
+                     'def run(value):\n    with Path("calls.txt").open("a") as log:\n'
+                     '        log.write("called\\n")\n    return value + "!"\n'),
+            miss=node("Return"))}}
+        settings = {"workspace": self.tmp.name}
+        run = self.store.start(doc, "different", settings)
+        self.assertEqual(run["state"]["value"], "DIFFERENT!")
+        self.assertEqual(self.store.replay(run["id"])["value"], "DIFFERENT!")
+        self.assertEqual((self.path.parent / "calls.txt").read_text(), "called\n")
+
+        doc["graphs"]["text"]["nodes"]["hit"]["python"] = "def run(value):\n    return 42\n"
+        self.assertIn("Text 型", self.store.start(doc, "different", settings)["state"]["error"])
+        doc["graphs"]["text"]["nodes"]["hit"]["python"] = "def run(value)\n"
+        with self.assertRaisesRegex(Error, "text/hit: 1行目"):
+            KERNEL.validate(doc)
+
+    def test_python_can_continue_to_a_durable_human_request(self):
+        human = self.doc["graphs"]["ask_policy"]["nodes"]["n0"]
+        human["python"] = 'def run(value):\n    return continue_with(dict(value, capacity=5))\n'
+        run = self.run_policy("ask_policy")
+        pending = run["state"]["pending"]
+        self.assertEqual((pending["op"], pending["input"]["capacity"]), ("Human", 5))
+        self.assertLess(run["state"]["events"][0]["step"], pending["step"])
+        finished = Store(self.path).resume(run["id"], pending["step"], "Split")
+        self.assertEqual(finished["state"]["value"]["tag"], "accepted")
+        self.assertEqual(self.store.replay(run["id"])["events"], 2)
+
+    def test_python_is_not_executed_from_an_input_plan(self):
+        plan = example()
+        plan["graphs"]["harness"]["nodes"]["bind"]["python"] = "def run(value):\n    return continue_with(value)\n"
+        self.doc["main"] = "apply_plan"
+        run = self.store.start(self.doc, [plan, SAMPLE], {})
+        self.assertIn("データとして受け取った手順", run["state"]["error"])
+        self.assertEqual(run["state"]["events"], [])
 
     def test_studio_without_little_agent(self):
         root = Path(self.tmp.name)

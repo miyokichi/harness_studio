@@ -132,6 +132,16 @@ class ChatTests(unittest.TestCase):
             self.workspace.save_answer("out/result.md", "変更")
         self.assertEqual((self.root / "out/result.md").read_text(encoding="utf-8"), "回答")
 
+    def test_exported_graph_executes_embedded_python(self):
+        doc = chat_graph()
+        doc["graphs"]["chat"]["nodes"]["command"]["python"] = (
+            'def run(value):\n    return {"tag": "result", "value": value["message"].upper()}\n'
+        )
+        exported = self.root / "chat.json"
+        exported.write_text(json.dumps(doc), encoding="utf-8")
+        agent = Mock(config=AgentConfig("test", self.root, False, None, ""), logger=None, stop=Mock(triggered=False))
+        self.assertEqual(ChatGraph.load(exported).run(agent, "worker").text, "WORKER")
+
     def test_workspace_boundaries(self):
         self.assertEqual(self.run_chat("../test.db")["state"]["status"], "error")
         with self.assertRaises(ValueError):

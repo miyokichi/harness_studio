@@ -5,6 +5,8 @@ import json
 import re
 from typing import Any, Callable
 
+from .python_nodes import PYTHON_EFFECT, compile_script, run_script
+
 
 class Error(ValueError):
     pass
@@ -92,7 +94,7 @@ class Kernel:
             except (KeyError, TypeError):
                 return False
         if t in self.sums:
-            return (isinstance(v, dict) and v.get("tag") in self.sums[t] and "value" in v
+            return (isinstance(v, dict) and isinstance(v.get("tag"), str) and v["tag"] in self.sums[t] and "value" in v
                     and self.matches(self.sums[t][v["tag"]], v["value"]))
         return t in self.types and self.types[t](v)
 
@@ -147,7 +149,7 @@ class Kernel:
             raise Error(f"unknown instruction {op}")
         return a, {"next": self.pair(a, b) if n.get("keep") else b}
 
-    def validate(self, doc, permitted=None):
+    def validate(self, doc, permitted=None, *, allow_python=True):
         try:
             graphs = doc["graphs"]
             if not graphs or set(graphs) & self.ops.keys():
@@ -162,6 +164,13 @@ class Kernel:
                 if ports[g["entry"]][0] != g["in"]:
                     raise Error(f"{name}: 開始端子の型が違います")
                 for i, (_, outputs) in ports.items():
+                    if "python" in nodes[i]:
+                        if not allow_python:
+                            raise Error(f"{name}/{i}: データとして受け取った手順では Python スクリプトを実行できません")
+                        try:
+                            compile_script(nodes[i]["python"])
+                        except ValueError as exc:
+                            raise Error(f"{name}/{i}: {exc}") from exc
                     edges = nodes[i].get("edges", {})
                     if set(edges) != set(outputs):
                         raise Error(f"{name}/{i}: 出力端子の配線を確認してください")
@@ -216,13 +225,51 @@ class Kernel:
 
     def reply(self, doc, s, answer):
         p = s["pending"]
-        if not self.matches(self.effects[p["op"]][1], answer):
-            raise Error("回答が要求の型に合いません")
         n = self.current_node(doc, s["programs"], s)
+        if p["op"] == PYTHON_EFFECT:
+            self.reply_python(doc, s, n, answer)
+        else:
+            if not self.matches(self.effects[p["op"]][1], answer):
+                raise Error("回答が要求の型に合いません")
+            self.advance(s, n, answer)
         s["events"].append(dict(p, answer=answer))
-        self.advance(s, n, answer)
         s.pop("pending")
-        s.update(status="running")
+        if s["status"] == "waiting" or s["status"] == "dispatching":
+            s.update(status="running")
+
+    def run_python(self, doc, s, workspace=None):
+        node = self.current_node(doc, s["programs"], s)
+        return run_script(node["python"], s["pending"]["input"], workspace)
+
+    def reply_python(self, doc, s, node, answer):
+        graphs = s["programs"].get(s["bundle"], doc)["graphs"]
+        graph = graphs[s["graph"]]
+        input_type, outputs = self.ports(node, graphs, graph)
+        value = answer["value"]
+        op = node["op"]
+        if answer["mode"] == "continue":
+            if not self.matches(input_type, value):
+                raise Error(f"continue_with に {input_type} 型の値を渡してください")
+            s.update(value=value, python_continued=True)
+            return
+        if op in ("Case", "MatchText"):
+            port = value.get("port") if isinstance(value, dict) else None
+            if not isinstance(port, str) or port not in outputs or "value" not in value:
+                raise Error("分岐の戻り値には出力端子の port と value を指定してください")
+            expected, value = outputs[port], value["value"]
+        elif op == "Return":
+            expected = graph["out"]
+        else:
+            expected = self.parts(outputs["next"])[1] if node.get("keep") else outputs["next"]
+        if not self.matches(expected, value):
+            raise Error(f"Python スクリプトは {expected} 型の値を返してください")
+        if op in ("Case", "MatchText"):
+            s.update(pc=node["edges"][port], value=value)
+        elif op == "Return":
+            s["value"] = value
+            self.execute(s, node, self.interpret(doc, s, node))
+        else:
+            self.advance(s, node, value)
 
     def interpret(self, doc, s, node) -> Transition:
         """Resolve this instruction and its input without running it or changing state."""
@@ -260,7 +307,7 @@ class Kernel:
                 return CallFunction(ref, lambda arguments: {"name": node["tool"], "arguments": arguments}, "ToolRequest")
             if ref == "@plan":
                 program, value = value
-                self.validate(program, self.external | set(node.get("needs", [])))
+                self.validate(program, self.external | set(node.get("needs", [])), allow_python=False)
                 bundle, target = digest(program), program["main"]
         elif op == "Perform":
             for index in reversed(range(len(scope))):
@@ -312,6 +359,9 @@ class Kernel:
             if s["steps"] > 512 or len(s["stack"]) > 40:
                 raise Error("実行ステップまたは呼び出し深さの上限に達しました")
             s["trace"].append([s["graph"], s["pc"]])
-            transition = self.interpret(doc, s, node)
+            if "python" in node and not s.pop("python_continued", False):
+                transition = AwaitReply(PYTHON_EFFECT)
+            else:
+                transition = self.interpret(doc, s, node)
             self.execute(s, node, transition)
         return s

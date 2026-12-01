@@ -8,6 +8,7 @@ from pathlib import Path
 
 from harness_studio.chat_graph import GRAPH_KERNEL, validate_cli_graph
 from harness_studio.kernel import Error
+from harness_studio.python_nodes import PYTHON_EFFECT
 from little_agent.agent import Agent, RunResult, _Execution
 from little_agent.messages import Message, tool_image_message
 from little_agent.tools import ReadFileTool, ToolContext
@@ -185,7 +186,13 @@ class ChatGraph:
                         return effects.finish(state["value"])
                     return RunResult(state["value"]) if schema is None else agent._structured_result(state["value"], schema)
                 pending = state["pending"]
-                answer = effects.dispatch(pending["op"], pending["input"])
+                if pending["op"] == PYTHON_EFFECT:
+                    try:
+                        answer = GRAPH_KERNEL.run_python(self.doc, state, agent.config.workspace)
+                    except ValueError as exc:
+                        raise Error(f"Python: {exc}") from exc
+                else:
+                    answer = effects.dispatch(pending["op"], pending["input"])
                 GRAPH_KERNEL.reply(self.doc, state, answer)
             return RunResult(agent._stop_message())
         finally:

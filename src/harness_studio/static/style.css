@@ -11,6 +11,8 @@ button{cursor:pointer}button:hover,button:focus-visible{border-color:var(--mint)
 #nodeDefinitions button:hover,#nodeDefinitions button:focus-visible{border-color:var(--mint)}
 #newDefinition{margin:8px 0 4px}
 #creator{width:460px;max-height:calc(100dvh - 32px)}
+#creator:has(.python-source){width:720px}
+#creator .python-source{resize:vertical;tab-size:4;font-size:14px;min-height:10rem}
 #creator fieldset{min-width:0;margin:10px 0;padding:4px 12px 8px;border:1px solid var(--line);border-radius:6px}
 #creator fieldset p{margin:6px 0;overflow-wrap:anywhere}
 #creator .type-description{margin:-4px 0 10px;font-family:inherit;line-height:1.55;overflow-wrap:anywhere}
