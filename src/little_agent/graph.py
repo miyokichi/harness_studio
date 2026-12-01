@@ -7,6 +7,9 @@ from dataclasses import asdict
 from pathlib import Path
 
 from harness_studio.chat_graph import GRAPH_KERNEL, validate_cli_graph
+from harness_studio.components import model_messages
+from harness_studio.chat_types import AGENT_SYSTEM_TEMPLATE
+from harness_studio.domain import SKILL
 from harness_studio.kernel import Error
 from harness_studio.python_nodes import PYTHON_EFFECT
 from little_agent.agent import Agent, RunResult, _Execution
@@ -14,23 +17,27 @@ from little_agent.messages import Message, tool_image_message
 from little_agent.tools import ReadFileTool, ToolContext
 
 
+def read_file_text(path, context: ToolContext):
+    if not path:
+        return ""
+    result = ReadFileTool().run(context, path=path)
+    if not result.ok:
+        raise Error(result.content)
+    return result.content
+
+
 def read_attachment(turn, context: ToolContext):
-    content = ""
-    if turn.get("file"):
-        result = ReadFileTool().run(context, path=turn["file"])
-        if not result.ok:
-            raise Error(result.content)
-        content = result.content
-    return dict(turn, attachment=content)
+    return dict(turn, attachment=read_file_text(turn.get("file", ""), context))
 
 
 def turn_prompt(turn, demo=False):
     file = turn.get("file")
     context = turn.get("context")
     if file:
-        context = dict(context or {}, file=file, text=turn["attachment"])
+        context = dict(context or {}, file=file, text=turn.get("attachment", ""))
     history = [Message(role=m["role"], content=m["content"]) for m in turn.get("history", [])]
-    return ("list workspace" if demo else turn["message"]), context, history
+    instruction = turn.get("model_prompt", turn["message"])
+    return ("list workspace" if demo else instruction), context, history
 
 
 class ChatEffects:
@@ -54,10 +61,10 @@ class ChatEffects:
             return {"tag": "turn", "value": value}
         if op == "ReadCommandMode":
             return {"tag": "disabled", "value": value}
-        if op == "ReadAttachment":
+        if op in ("ReadAttachment", "ReadFileText"):
             config = self.agent.config
             context = ToolContext(config.workspace, config.readable_paths, config.writable_paths)
-            return read_attachment(value, context)
+            return read_file_text(value, context) if op == "ReadFileText" else read_attachment(value, context)
         if op == "AgentSkills":
             instruction, context, _ = turn_prompt(value, self.demo)
             text = self.agent._compose_prompt(instruction, context)
@@ -66,6 +73,10 @@ class ChatEffects:
             return dict(value, memory_sections=[list(section) for section in self.agent.memory.sections()])
         if op == "AgentPrepare":
             return self.prepare(value)
+        if op == "LanguageModel":
+            messages = [Message(**message) for message in model_messages(value, SKILL)]
+            reply = self.agent.model_step(messages, 1, tool_names=set())
+            return {"text": reply.content, "role": "assistant"}
         if op == "AgentModel":
             return self.model(value)
         if op == "AgentTool":
@@ -113,13 +124,13 @@ class ChatEffects:
 
     def prepare(self, turn):
         if self.demo and turn.get("file"):
-            return {"tag": "preview", "value": turn["attachment"]}
+            return {"tag": "preview", "value": turn.get("attachment", "")}
         instruction, context, history = turn_prompt(turn, self.demo)
         messages = self.agent.prepare_messages(instruction, context, self.options.get("output_schema"), history,
                                                tool_names=self.tools, skill_prompts=turn.get("skill_prompts"),
-                                               memory_sections=turn.get("memory_sections"))
-        if self.instructions:
-            messages[0].content += "\n\n" + self.instructions
+                                               memory_sections=turn.get("memory_sections"),
+                                               system_template=turn.get("system_template", AGENT_SYSTEM_TEMPLATE),
+                                               instructions=self.instructions)
         state = {"step": 0, "messages": [asdict(m) for m in messages]}
         return {"tag": "model", "value": state}
 

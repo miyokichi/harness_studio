@@ -1,5 +1,6 @@
 """Local-only server for the visual harness editor."""
 import argparse
+import inspect
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -9,11 +10,12 @@ import webbrowser
 
 from .chat_graph import chat_graph, open_chat_graph, tool_nodes, validate_cli_graph
 from .chat_types import STUDIO_TOOLS, agent_options
-from .domain import CHOICES, EFFECTS, OPS, SAMPLE, SKILL, SUMS, TYPES
-from .examples import chain, example
+from .components import COMPONENTS, catalog, model_messages
+from .domain import CHOICES, EFFECTS, OPS, PORT_BASES, SAMPLE, SKILL, SUMS, TYPES
+from .examples import chain, example, upgrade_layout_graphs
 from .execution_views import (CONVERSATION_INPUTS, CONVERSATION_OUTPUTS, TURN_VIEW,
                               conversation_input, conversation_view, run_conversation, run_project)
-from .kernel import Error
+from .kernel import Error, TYPE_ALIASES
 from .local_chat import Workspace
 from .python_nodes import compile_script
 from .slides import pptx_bytes
@@ -23,7 +25,45 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 BUILTIN_PROJECTS = {1: ("PPT レイアウト", example), 2: ("little-agent", chat_graph)}
 TURN_SAMPLE = {"message": "ファイル一覧", "file": "", "history": []}
 SAMPLES = {"Draft": SAMPLE, "Text": "", "Turn": TURN_SAMPLE, "AttachedTurn": dict(TURN_SAMPLE, attachment=""),
+           "Message": {"text": ""}, "JSON": {}, "Table": [],
+           "Question": {"text": "処理を続けますか？", "actions": ["続ける", "停止"]},
            "ToolArguments": {}, "ToolRequest": {"name": "list_dir", "arguments": {"path": "."}}}
+
+
+def node_source(kind, key, workspace):
+    if kind == "function":
+        functions = [OPS[key][2]]
+    elif kind == "component":
+        functions = [COMPONENTS[key].run]
+    elif kind == "request" and key in HUMAN_EFFECTS:
+        functions = [Store.consume]
+    elif kind == "request" and key in ("Model", "LanguageModel", "Recall", "Retain", "Lean"):
+        from .adapters import dispatch, language_model
+        functions = [language_model, model_messages] if key == "LanguageModel" else [dispatch]
+    elif kind == "request" and key == "Judge":
+        functions = [KERNEL.interpret.__func__]
+    elif kind == "request" and key in EFFECTS:
+        workspace.require_agent()
+        from little_agent.agent import Agent
+        from little_agent.graph import ChatEffects, read_file_text, turn_prompt
+        from little_agent.tools import ReadFileTool
+        from .agent_runtime import agent_command, custom_command
+        methods = {
+            "AgentPrepare": [ChatEffects.prepare, turn_prompt, Agent.prepare_messages, Agent._compose_prompt, Agent._system_prompt],
+            "AgentModel": [ChatEffects.model, Agent.model_step],
+            "AgentToolGate": [ChatEffects.needs_approval], "AgentTool": [ChatEffects.tool, Agent.tool_step],
+            "AgentSkipTool": [ChatEffects.tool], "AgentValidate": [ChatEffects.finish, Agent._structured_result],
+            "AgentBuiltinCommand": [agent_command], "AgentCustomCommand": [custom_command],
+            "ReadFileText": [read_file_text, ReadFileTool.run], "ReadAttachment": [read_file_text, ReadFileTool.run]}
+        functions = methods.get(key, [Workspace.effect, ChatEffects.dispatch])
+    else:
+        raise Error("この処理には表示できる登録関数がありません")
+    for fn in functions:
+        for name in fn.__code__.co_names:
+            helper = fn.__globals__.get(name)
+            if inspect.isfunction(helper) and helper.__module__ == fn.__module__ and helper not in functions:
+                functions.append(helper)
+    return "\n\n".join(inspect.getsource(fn).strip() for fn in functions)
 
 
 class App(BaseHTTPRequestHandler):
@@ -93,7 +133,9 @@ class App(BaseHTTPRequestHandler):
             main = doc["graphs"][doc["main"]]
             if (main["in"], main["out"]) == ("Turn", "Text") and not any("view" in g for g in doc["graphs"].values()):
                 main["view"] = dict(TURN_VIEW)
-        elif "agent" in doc:
+        if project == 1 and row:
+            upgrade_layout_graphs(doc)
+        if project != 2 and "agent" in doc:
             doc["agent"] = agent_options(doc["agent"])
         return doc
 
@@ -146,7 +188,16 @@ class App(BaseHTTPRequestHandler):
 
     @staticmethod
     def run_data(run):
-        return dict(run, project=run_project(run), conversation=run_conversation(run))
+        calls = []
+        for event in run["state"]["events"]:
+            if event["op"] == "AgentModel":
+                messages = event["input"]["messages"]
+            elif event["op"] == "LanguageModel":
+                messages = model_messages(event["input"], run["settings"].get("skill", SKILL))
+            else:
+                continue
+            calls.append({"graph": event["graph"], "node": event["node"], "messages": messages})
+        return dict(run, project=run_project(run), conversation=run_conversation(run), model_calls=calls)
 
     def start_run(self, data):
         doc = data["doc"]
@@ -200,7 +251,9 @@ class App(BaseHTTPRequestHandler):
                               "sample": SAMPLES.get(doc["graphs"][doc["main"]]["in"]), "samples": SAMPLES,
                               "conversation_inputs": CONVERSATION_INPUTS, "conversation_outputs": CONVERSATION_OUTPUTS,
                               "skill": SKILL, "ops": {k:v[:2] for k,v in OPS.items()},
+                              "components": catalog(),
                               "effects": EFFECTS,"sums":SUMS,"types":list(TYPES)+list(SUMS), "choices": CHOICES,
+                              "port_bases": PORT_BASES, "type_aliases": TYPE_ALIASES,
                               "human_effects": sorted(HUMAN_EFFECTS), "published": self.published_urls()})
         if path == "/api/runs":
             return self.json(store.history())
@@ -262,6 +315,11 @@ class App(BaseHTTPRequestHandler):
             elif path == "/api/check-python":
                 compile_script(data["source"])
                 result = {"ok": True}
+            elif path == "/api/check-component":
+                KERNEL.component(data["node"])
+                result = {"ok": True}
+            elif path == "/api/node-source":
+                result = {"code": node_source(data["source"], data["target"], self.server.workspace)}
             elif path in ("/api/save", "/api/check"):
                 doc = data["doc"]
                 KERNEL.validate(doc)

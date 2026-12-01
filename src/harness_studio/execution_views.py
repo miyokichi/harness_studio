@@ -4,8 +4,10 @@ from .kernel import Error
 
 
 CONVERSATION_INPUTS = {"Text": {"message": "入力全体"},
+                       "Message": {"message": "text", "attachment": "file", "history": "history"},
                        "Turn": {"message": "message", "attachment": "file", "history": "history"}}
 CONVERSATION_OUTPUTS = {"Text": {"value": "出力全体"},
+                        "Message": {"text": "text"},
                         "Turn": {"message": "message"},
                         "AttachedTurn": {"message": "message", "attachment": "attachment"}}
 TURN_VIEW = {"kind": "conversation", "input": "Turn", "output": "value",
@@ -21,13 +23,13 @@ def conversation_view(graph):
         return None
     input_type = view.get("input")
     if input_type != graph["in"] or input_type not in CONVERSATION_INPUTS:
-        raise Error("会話の入力を Text または Turn 型につないでください")
+        raise Error("会話の入力を Text、Message または Turn 型につないでください")
     if view.get("output") not in CONVERSATION_OUTPUTS.get(graph["out"], {}):
         raise Error("会話の返答をテキストの出力につないでください")
     for key in ("attachment", "history"):
         enabled = view.get(key, False)
         if type(enabled) is not bool or (enabled and key not in CONVERSATION_INPUTS[input_type]):
-            raise Error("会話の添付と履歴を渡すには Turn 型の入力が必要です")
+            raise Error("会話の添付と履歴を渡すには Message または Turn 型の入力が必要です")
     return view
 
 
@@ -86,6 +88,9 @@ def conversation_input(doc, request, settings, load_run):
             if previous["file"]:
                 input_entry["file"] = previous["file"]
                 for event in parent["state"]["events"]:
+                    if event["op"] == "ReadFileText" and event["input"] == previous["file"]:
+                        input_entry["attachment"] = event["answer"]
+                        break
                     if event["op"] == "ReadAttachment" and "attachment" in event["answer"]:
                         input_entry["attachment"] = event["answer"]["attachment"]
                         break
@@ -104,6 +109,8 @@ def conversation_input(doc, request, settings, load_run):
             if "attachment" in entry:
                 content += "\n\n📎 " + entry["file"] + "\n" + entry["attachment"]
             prompt_history.append({"role": entry["role"], "content": content})
+    if view["input"] == "Message":
+        return {"text": message, "role": "user", "file": file, "history": prompt_history}, record
     return {"message": message, "file": file, "history": prompt_history}, record
 
 

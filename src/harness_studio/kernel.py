@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any, Callable
 
+from .components import compare_text, resolve as resolve_component
 from .python_nodes import PYTHON_EFFECT, compile_script, run_script
 
 
@@ -22,6 +23,13 @@ class CallFunction:
     name: str
     function: Callable
     result_type: str
+
+
+@dataclass(frozen=True)
+class CallBranch:
+    name: str
+    function: Callable
+    outputs: dict
 
 
 @dataclass(frozen=True)
@@ -43,6 +51,7 @@ class TakeBranch:
 @dataclass(frozen=True)
 class AwaitReply:
     effect: str
+    argument: Any
 
 
 @dataclass(frozen=True)
@@ -50,12 +59,17 @@ class ReturnValue:
     caller_node: dict | None
 
 
-Transition = CallFunction | EnterGraph | TakeBranch | AwaitReply | ReturnValue
+Transition = CallFunction | CallBranch | EnterGraph | TakeBranch | AwaitReply | ReturnValue
+
+
+TYPE_ALIASES = {"AttachedTurn": "Turn", "ToolArguments": "JSON"}
+_ALIAS_PATTERN = re.compile(r"\b(?:" + "|".join(TYPE_ALIASES) + r")\b")
 
 
 class Kernel:
-    def __init__(self, ops, effects, types, sums, external):
+    def __init__(self, ops, effects, types, sums, external, port_bases=None):
         self.ops, self.effects = ops, effects
+        self.port_bases = port_bases or {}
         self.types, self.sums, self.external = types, sums, set(external)
 
     @staticmethod
@@ -90,7 +104,7 @@ class Kernel:
         if t.startswith("Plan<"):
             try:
                 main = v["graphs"][v["main"]]
-                return t == f"Plan<{main['in']},{main['out']}>"
+                return self.same_type(t, f"Plan<{main['in']},{main['out']}>")
             except (KeyError, TypeError):
                 return False
         if t in self.sums:
@@ -98,10 +112,36 @@ class Kernel:
                     and self.matches(self.sums[t][v["tag"]], v["value"]))
         return t in self.types and self.types[t](v)
 
+    def component(self, node):
+        try:
+            return resolve_component(node, self.known)
+        except (ValueError, re.error) as exc:
+            raise Error(str(exc)) from exc
+
     def ports(self, n, graphs, g):
         op, ref = n["op"], n.get("ref")
+        if "fields" in n and op != "Perform":
+            raise Error("入力元と結果のフィールドはテキスト要求に指定してください")
+        if "save_as" in n:
+            names = n["save_as"]
+            if (op not in ("Apply", "Handle", "Perform") or n.get("keep") or n.get("branches") or "fields" in n
+                    or not isinstance(names, dict) or set(names) != {"input", "result"}
+                    or not all(isinstance(v, str) and v.strip() for v in names.values())
+                    or names["input"] == names["result"]):
+                raise Error("入力と結果には異なるフィールド名を指定してください")
+            inner = {k: v for k, v in n.items() if k != "save_as"}
+            a, outputs = self.ports(inner, graphs, g)
+            if set(outputs) != {"next"}:
+                raise Error("入力と結果をまとめるには単一の出力が必要です")
+            return a, {"next": "JSON"}
         if op == "Return":
             return g["out"], {}
+        if op == "ForEach":
+            row = graphs[ref]
+            if (not self.connects("JSON", row["in"]) or not self.connects(row["out"], "JSON")
+                    or n.get("keep") or n.get("branches")):
+                raise Error("各行を処理するグラフには JSON → JSON を指定してください")
+            return "Table", {"next": "Table"}
         if op == "Case":
             return ref, self.sums[ref]
         if op == "MatchText":
@@ -128,6 +168,13 @@ class Kernel:
             a = self.sums[b][n["tag"]]
         elif op == "Perform":
             a, b = self.effects[ref]
+            if "fields" in n:
+                fields = n["fields"]
+                if ((a, b) != ("Text", "Text") or n.get("keep") or n.get("branches")
+                        or fields["type"] not in ("JSON", "Message", "Turn")
+                        or not all(isinstance(fields[k], str) and fields[k] for k in ("from", "to"))):
+                    raise Error("テキスト要求の入力元と結果のフィールドを指定してください")
+                return fields["type"], {"next": fields["type"]}
         elif op == "Apply" and ref == "@plan":
             arg, b = n["arg"], n["result"]
             if arg not in (self.types | self.sums) or b not in (self.types | self.sums):
@@ -136,17 +183,28 @@ class Kernel:
         elif op == "Apply" and ref == "@tool_request":
             if not isinstance(n.get("tool"), str) or not n["tool"].strip():
                 raise Error("ツール名を指定してください")
-            a, b = "ToolArguments", "ToolRequest"
+            a, b = "JSON", "ToolRequest"
+        elif op == "Apply" and ref == "@component":
+            _, _, a, outputs = self.component(n)
+            if "next" not in outputs:
+                if n.get("keep"):
+                    raise Error("Branching components return a value on one output port.")
+                return a, outputs
+            b = outputs["next"]
         elif op == "Apply" and ref in self.ops:
             a, b = self.ops[ref][:2]
         elif op in ("Apply", "Handle"):
             a, b = graphs[ref]["in"], graphs[ref]["out"]
             if op == "Handle":
                 h = graphs[n["handler"]]
-                if (h["in"], h["out"]) != self.effects[n["effect"]]:
+                if not all(self.same_type(x, y) for x, y in zip((h["in"], h["out"]), self.effects[n["effect"]])):
                     raise Error("ハンドラの入出力型が要求と一致しません")
         else:
             raise Error(f"unknown instruction {op}")
+        if n.get("branches"):
+            if b not in self.sums or n.get("keep"):
+                raise Error("名前付きの分岐にはタグ付きの結果が必要です")
+            return a, self.sums[b]
         return a, {"next": self.pair(a, b) if n.get("keep") else b}
 
     def validate(self, doc, permitted=None, *, allow_python=True):
@@ -161,7 +219,7 @@ class Kernel:
                 if g["entry"] not in nodes:
                     raise Error(f"{name}: 開始ノードを指定してください")
                 ports = {i: self.ports(n, graphs, g) for i, n in nodes.items()}
-                if ports[g["entry"]][0] != g["in"]:
+                if not self.connects(g["in"], ports[g["entry"]][0]):
                     raise Error(f"{name}: 開始端子の型が違います")
                 for i, (_, outputs) in ports.items():
                     if "python" in nodes[i]:
@@ -175,7 +233,7 @@ class Kernel:
                     if set(edges) != set(outputs):
                         raise Error(f"{name}/{i}: 出力端子の配線を確認してください")
                     for label, target in edges.items():
-                        if target not in ports or ports[target][0] != outputs[label]:
+                        if target not in ports or not self.connects(outputs[label], ports[target][0]):
                             raise Error(f"{name}/{i}.{label}: {outputs[label]} を受ける端子が必要です")
             # Infer unhandled effects as a least fixed point over graph calls.
             required = {k: set() for k in graphs}
@@ -192,7 +250,7 @@ class Kernel:
                         elif op == "Handle":
                             found |= required[ref] - {n["effect"]}
                             found |= required[n["handler"]]
-                        elif op == "Apply" and ref != "@tool_request" and ref in graphs:
+                        elif op in ("Apply", "ForEach") and ref not in ("@tool_request", "@component") and ref in graphs:
                             found |= required[ref]
                     if found - required[name]:
                         required[name] |= found
@@ -215,8 +273,37 @@ class Kernel:
                 "bundle":"root", "programs":{}, "steps": 0, "status": "running", "events": [], "trace": []}
 
     @staticmethod
-    def advance(s, n, value):
-        s.update(pc=n["edges"]["next"], value=[s["value"], value] if n.get("keep") else value)
+    def canonical_type(name):
+        return _ALIAS_PATTERN.sub(lambda match: TYPE_ALIASES[match[0]], name)
+
+    def same_type(self, a, b):
+        return a == b or self.canonical_type(a) == self.canonical_type(b)
+
+    def connects(self, output, input_type):
+        output, input_type = self.canonical_type(output), self.canonical_type(input_type)
+        return output == input_type or input_type in self.port_bases.get(output, ())
+
+    def legacy_input(self, typ, value):
+        if typ == "AttachedTurn":
+            return {"attachment": "", **value}
+        parts = self.parts(typ)
+        if parts and "AttachedTurn" in typ:
+            return [self.legacy_input(t, v) for t, v in zip(parts, value)]
+        return value
+
+    def advance(self, s, n, value):
+        if "save_as" in n:
+            names = n["save_as"]
+            value = {names["input"]: s["value"], names["result"]: value}
+        if "fields" in n:
+            fields = n["fields"]
+            value = {**s["value"], fields["to"]: value}
+            if not self.matches(fields["type"], value):
+                raise Error("フィールド更新後の値が入力型に合いません")
+        if n.get("branches"):
+            s.update(pc=n["edges"][value["tag"]], value=value["value"])
+        else:
+            s.update(pc=n["edges"]["next"], value=[s["value"], value] if n.get("keep") else value)
 
     @staticmethod
     def current_node(doc, programs, location):
@@ -247,27 +334,35 @@ class Kernel:
         input_type, outputs = self.ports(node, graphs, graph)
         value = answer["value"]
         op = node["op"]
+        branching = op in ("Case", "MatchText") or (bool(outputs) and "next" not in outputs)
         if answer["mode"] == "continue":
             if not self.matches(input_type, value):
                 raise Error(f"continue_with に {input_type} 型の値を渡してください")
             s.update(value=value, python_continued=True)
             return
-        if op in ("Case", "MatchText"):
+        if branching:
             port = value.get("port") if isinstance(value, dict) else None
+            if node.get("branches") and port is None and isinstance(value, dict):
+                port = value.get("tag")
             if not isinstance(port, str) or port not in outputs or "value" not in value:
                 raise Error("分岐の戻り値には出力端子の port と value を指定してください")
             expected, value = outputs[port], value["value"]
         elif op == "Return":
             expected = graph["out"]
+        elif "save_as" in node:
+            inner = {k: v for k, v in node.items() if k != "save_as"}
+            expected = self.ports(inner, graphs, graph)[1]["next"]
         else:
             expected = self.parts(outputs["next"])[1] if node.get("keep") else outputs["next"]
         if not self.matches(expected, value):
             raise Error(f"Python スクリプトは {expected} 型の値を返してください")
-        if op in ("Case", "MatchText"):
+        if branching:
             s.update(pc=node["edges"][port], value=value)
         elif op == "Return":
             s["value"] = value
             self.execute(s, node, self.interpret(doc, s, node))
+        elif "fields" in node:
+            s.update(pc=node["edges"]["next"], value=value)
         else:
             self.advance(s, node, value)
 
@@ -290,8 +385,8 @@ class Kernel:
             if node.get("trim"):
                 subject = subject.strip()
             for rule in node["rules"]:
-                matches = subject in rule["values"] if rule["mode"] == "exact" else subject.startswith(tuple(rule["values"]))
-                if matches:
+                method = "equals" if rule["mode"] == "exact" else "starts with"
+                if any(compare_text(subject, text, method, case_sensitive=True) for text in rule["values"]):
                     return TakeBranch(node["edges"][rule["label"]], value)
             return TakeBranch(node["edges"]["otherwise"], value)
         if op == "Tag":
@@ -299,24 +394,44 @@ class Kernel:
 
         bundle, scope, target = s["bundle"], s["scope"], ref
         program = None
-        if op == "Apply":
+        if op == "ForEach":
+            if not value:
+                return TakeBranch(node["edges"]["next"], [])
+            value = value[0]
+        elif op == "Apply":
             if ref in self.ops:
                 _, result_type, function = self.ops[ref]
                 return CallFunction(ref, function, result_type)
             if ref == "@tool_request":
                 return CallFunction(ref, lambda arguments: {"name": node["tool"], "arguments": arguments}, "ToolRequest")
+            if ref == "@component":
+                item, settings, _, outputs = self.component(node)
+
+                def run_component(argument):
+                    try:
+                        return item.run(argument, settings)
+                    except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                        raise Error(f"{item.label}: {exc}") from exc
+
+                if "next" in outputs:
+                    return CallFunction(item.label, run_component, outputs["next"])
+                return CallBranch(item.label, run_component, outputs)
             if ref == "@plan":
                 program, value = value
                 self.validate(program, self.external | set(node.get("needs", [])), allow_python=False)
                 bundle, target = digest(program), program["main"]
         elif op == "Perform":
+            if "fields" in node:
+                value = value.get(node["fields"]["from"], "")
+                if not isinstance(value, str):
+                    raise Error("入力元フィールドにテキストが必要です")
             for index in reversed(range(len(scope))):
                 effect, handler, handler_bundle = scope[index]
                 if effect == ref:
                     target, bundle, scope = handler, handler_bundle, scope[:index]
                     break
             else:
-                return AwaitReply(ref)
+                return AwaitReply(ref, value)
         elif op == "Handle":
             scope = scope + [[node["effect"], node["handler"], bundle]]
         else:
@@ -334,33 +449,54 @@ class Kernel:
                 if not self.matches(result_type, result):
                     raise Error(f"{name}: 関数の戻り値が型に合いません")
                 self.advance(s, node, result)
+            case CallBranch(name, function, outputs):
+                port, payload = function(s["value"])
+                if not self.matches(outputs[port], payload):
+                    raise Error(f"{name}: {port} には {outputs[port]} 型の値が必要です")
+                s.update(pc=node["edges"][port], value=payload)
             case EnterGraph():
                 if transition.program is not None:
                     s["programs"][transition.bundle] = transition.program
                 s["stack"].append({k: s[k] for k in ("graph", "pc", "value", "scope", "bundle")})
+                if node["op"] == "ForEach":
+                    s["stack"][-1]["results"] = []
+                    s["stack"][-1]["entry"] = transition.entry
                 s.update(bundle=transition.bundle, graph=transition.graph, pc=transition.entry,
                          scope=transition.scope, value=transition.argument)
             case TakeBranch(target, payload):
                 s.update(pc=target, value=payload)
-            case AwaitReply(effect):
-                s.update(status="waiting", pending={"op": effect, "input": s["value"],
+            case AwaitReply(effect, argument):
+                s.update(status="waiting", pending={"op": effect, "input": argument,
                          "step": s["steps"], "graph": s["graph"], "node": s["pc"]})
             case ReturnValue(None):
                 s.update(status="done")
             case ReturnValue(caller_node):
                 result = s["value"]
+                frame = s["stack"][-1]
+                if caller_node["op"] == "ForEach":
+                    results = frame["results"]
+                    results.append(result)
+                    if len(results) < len(frame["value"]):
+                        s.update(pc=frame["entry"], value=frame["value"][len(results)])
+                        return
+                    result = results
+                    del frame["results"], frame["entry"]
                 s.update(s["stack"].pop())
                 self.advance(s, caller_node, result)
 
     def drive(self, doc, s):
         while s["status"] == "running":
             node = self.current_node(doc, s["programs"], s)
+            graphs = s["programs"].get(s["bundle"], doc)["graphs"]
+            typ = self.ports(node, graphs, graphs[s["graph"]])[0]
+            if "AttachedTurn" in typ:
+                s["value"] = self.legacy_input(typ, s["value"])
             s["steps"] += 1
             if s["steps"] > 512 or len(s["stack"]) > 40:
                 raise Error("実行ステップまたは呼び出し深さの上限に達しました")
             s["trace"].append([s["graph"], s["pc"]])
             if "python" in node and not s.pop("python_continued", False):
-                transition = AwaitReply(PYTHON_EFFECT)
+                transition = AwaitReply(PYTHON_EFFECT, s["value"])
             else:
                 transition = self.interpret(doc, s, node)
             self.execute(s, node, transition)

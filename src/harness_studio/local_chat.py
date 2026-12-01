@@ -44,7 +44,7 @@ class Workspace:
             return value[1]
 
         from little_agent.control import StopController
-        from little_agent.graph import ChatEffects, read_attachment, turn_prompt
+        from little_agent.graph import ChatEffects, read_attachment, read_file_text, turn_prompt
         from little_agent.tools import ToolContext
 
         from .agent_runtime import agent_command, custom_command, studio_agent, studio_config
@@ -52,8 +52,9 @@ class Workspace:
         config = studio_config(self.root)
         if op == "AgentCustomCommand":
             return custom_command(config, value)
-        if op == "ReadAttachment":
-            return read_attachment(value, ToolContext(self.root, config.readable_paths, config.writable_paths))
+        if op in ("ReadAttachment", "ReadFileText"):
+            context = ToolContext(self.root, config.readable_paths, config.writable_paths)
+            return read_file_text(value, context) if op == "ReadFileText" else read_attachment(value, context)
         rid = request_id.rsplit("-", 1)[0]
         stop = StopController(config.stop_hotkey)
         with self._lock:

@@ -50,6 +50,7 @@ footer{padding:8px 14px;color:var(--dim);font-size:12px;border-top:1px solid var
 .context-menu button:hover,.context-menu button:focus-visible{background:#2c3d43;border-color:#48635c;outline:none}
 .context-menu button.danger{color:#ffbdab}
 .port{min-width:0;overflow-wrap:anywhere}
+.port>span{font-family:inherit;color:#acb8c4;margin-inline-end:.65em}
 .outs{min-width:0}
 .match-ports{display:block}
 .match-ports .port.out{text-align:right}

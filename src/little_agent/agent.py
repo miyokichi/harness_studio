@@ -27,6 +27,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from harness_studio.chat_types import AGENT_SYSTEM_TEMPLATE
+from harness_studio.components import format_text
 from little_agent import schema as json_schema
 from little_agent.config import AgentConfig
 from little_agent.control import StopController
@@ -140,7 +142,8 @@ class Agent:
         return self._structured_result(final, output_schema)
 
     def prepare_messages(self, instruction, context=None, output_schema=None, history=None, *,
-                         tool_names: set[str] | None = None, skill_prompts=None, memory_sections=None) -> list[Message]:
+                         tool_names: set[str] | None = None, skill_prompts=None, memory_sections=None,
+                         system_template=AGENT_SYSTEM_TEMPLATE, instructions="") -> list[Message]:
         """Build the initial conversation for either execution frontend."""
         if self.mcp is not None and self.mcp.refresh():
             self._register_mcp_tools()
@@ -151,7 +154,8 @@ class Agent:
         if skill_prompts is None:
             skill_prompts = [skill.as_prompt() for skill in self.skills.select_for_text(prompt)]
         messages = [self._system_prompt(skill_prompts, output_schema, conversational=bool(history),
-                                        tool_names=tool_names, memory_sections=memory_sections)]
+                                        tool_names=tool_names, memory_sections=memory_sections,
+                                        template=system_template, instructions=instructions)]
         # A system message inside the caller's history would fight the one above.
         messages.extend(
             message for message in (history or ()) if message.role != "system"
@@ -267,6 +271,8 @@ class Agent:
         conversational: bool = False,
         tool_names: set[str] | None = None,
         memory_sections=None,
+        template=AGENT_SYSTEM_TEMPLATE,
+        instructions="",
     ) -> Message:
         tools = self.tools if tool_names is None else self.tools.restricted_to(tool_names)
         skill_text = "\n\n".join(skill_prompts) or "(no matching skills)"
@@ -277,28 +283,22 @@ class Agent:
             else "You are Little Agent, a task runner. You are given one task, with "
             "everything you need to do it."
         )
-        content = (
-            f"{opening} Use tools when they help. Keep actions "
-            "inside the configured workspace and explicitly allowed paths. "
-            "Prefer concise, practical answers.\n\n"
-            f"Workspace: {self.config.workspace}\n\n"
-            f"Readable paths: {_paths_text(self.config.readable_paths)}\n"
-            f"Writable paths: {_paths_text(self.config.writable_paths)}\n\n"
-            f"Available tools:\n{tools.descriptions()}\n\n"
-            f"Relevant skills:\n{skill_text}"
-        )
-        # Empty for the null store, so this whole block vanishes without memory.
-        for heading, body in self.memory.sections() if memory_sections is None else memory_sections:
-            content += f"\n\n## {heading}\n{body}"
-        for heading, body in self.mcp.sections() if self.mcp is not None else ():
-            content += f"\n\n## {heading}\n{body}"
+        memory = self.memory.sections() if memory_sections is None else memory_sections
+        mcp = self.mcp.sections() if self.mcp is not None else ()
+        schema = ""
         if output_schema is not None:
-            content += (
+            schema = (
                 "\n\n## Required output format\n"
                 "Your FINAL message must be a single JSON value that validates against this "
                 "JSON Schema. Output the JSON only: no prose, no explanation, no code fences.\n"
                 + json.dumps(output_schema, ensure_ascii=False)
             )
+        content = format_text(template, {
+            "opening": opening, "workspace": str(self.config.workspace), "tools": tools.descriptions(),
+            "readable_paths": _paths_text(self.config.readable_paths), "writable_paths": _paths_text(self.config.writable_paths),
+            "skills": skill_text, "memory": "".join(f"\n\n## {h}\n{b}" for h, b in memory),
+            "mcp": "".join(f"\n\n## {h}\n{b}" for h, b in mcp), "schema": schema,
+            "instructions": "\n\n" + instructions if instructions else ""})
         return Message(role="system", content=content)
 
     # --- tools ---------------------------------------------------------------

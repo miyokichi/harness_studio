@@ -2,16 +2,16 @@
 
 import re
 
-from .chat_types import CHAT_EFFECTS, agent_options
-from .domain import EFFECTS, OPS, SUMS, TYPES
-from .examples import chain, graph, node
+from .chat_types import AGENT_SYSTEM_TEMPLATE, CHAT_EFFECTS, agent_options
+from .domain import EFFECTS, OPS, PORT_BASES, SUMS, TYPES
+from .examples import chain, component, fold_cases, graph, node, same_instructions
 from .kernel import Error, Kernel
 
 
-GRAPH_KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, CHAT_EFFECTS)
+GRAPH_KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, {*CHAT_EFFECTS, "LanguageModel"}, PORT_BASES)
 
 
-def agent_graph(tool_graph):
+def agent_graph(tool_graph, *, components=True):
     flow = graph("AttachedTurn", "Text",
         skills=node("Perform", "AgentSkills", next="memory"),
         memory=node("Perform", "AgentRecall", next="prepare"),
@@ -23,6 +23,11 @@ def agent_graph(tool_graph):
         tool=node("Apply", tool_graph, next="after"),
         after=node("Case", "AfterTool", model="model", more="tool", limit="end"),
         end=node("Return"))
+    if components:
+        flow["nodes"]["prompt"] = dict(component("PromptTemplate", settings={
+            "input_type": "AttachedTurn", "output_type": "AttachedTurn", "template": "{message}", "target": "model_prompt"},
+            next="skills"), xy=[24, 185])
+        flow["entry"] = "prompt"
     for key, xy in {"skills": [24, 24], "memory": [260, 24], "prepare": [508, 24], "start": [750, 24],
                     "model": [260, 185], "reply": [508, 185], "tool": [750, 185],
                     "after": [750, 345], "validate": [508, 345], "end": [990, 24]}.items():
@@ -67,7 +72,7 @@ def tool_nodes(graphs, tool):
         return name
 
     for key, existing in graphs.items():
-        if existing.get("tool") == tool and (existing.get("in"), existing.get("out")) == ("ToolArguments", "Text"):
+        if existing.get("tool") == tool and existing.get("in") in ("JSON", "ToolArguments") and existing.get("out") == "Text":
             return {"main": key, "graphs": {}}
 
     added = {}
@@ -76,11 +81,11 @@ def tool_nodes(graphs, tool):
     if bridge is None:
         dispatch = unique("agent_tool")
         bridge = unique("call_tool")
-        added[dispatch] = tool_graph()
-        added[bridge] = dict(direct_tool_graph(dispatch), tool_bridge=True)
+        added[dispatch] = fold_cases(tool_graph())
+        added[bridge] = dict(fold_cases(direct_tool_graph(dispatch)), tool_bridge=True)
     slug = re.sub(r"[^A-Za-z0-9_]+", "_", tool).strip("_") or "request"
     name = unique(f"tool_{slug}")
-    added[name] = dict(graph("ToolArguments", "Text",
+    added[name] = dict(graph("JSON", "Text",
         request=dict(node("Apply", "@tool_request", next="call"), tool=tool),
         call=node("Apply", bridge, next="end"), end=node("Return")), tool=tool)
     return {"main": name, "graphs": added}
@@ -125,19 +130,56 @@ def command_graph():
 
 
 def chat_graph():
-    return {"main": "chat", "agent": agent_options({}), "graphs": {
-        "chat": graph("Turn", "Text",
-            command=node("Apply", "conversation_commands", next="route"),
-            route=node("Case", "CommandReply", turn="attachment", result="end"),
-            attachment=node("Perform", "ReadAttachment", next="agent"),
-            agent=dict(node("Apply", "little_agent", next="learn"), keep=True),
-            learn=node("Perform", "AgentRemember", next="end"), end=node("Return")),
+    doc = {"main": "chat", "agent": agent_options({}), "graphs": {
+        "chat": conversation_graph(),
         "little_agent": agent_graph("agent_tool"),
         "conversation_commands": command_graph(),
         "agent_tool": tool_graph(),
         "call_tool": dict(direct_tool_graph("agent_tool"), tool_bridge=True),
         "tool_catalog": chain("Text", "Text", ("Perform", "AgentToolCatalog")),
         "mcp_resources": chain("Text", "Text", ("Perform", "AgentMcpResources"))}}
+    simplify_chat(doc["graphs"])
+    return doc
+
+
+def simplify_chat(graphs):
+    references = {"chat": conversation_graph(), "little_agent": agent_graph("agent_tool"),
+                  "agent_tool": tool_graph(), "call_tool": direct_tool_graph("agent_tool"),
+                  "conversation_commands": command_graph()}
+    for name, reference in references.items():
+        flow = graphs.get(name, {})
+        if not same_instructions(flow, reference):
+            continue
+        nodes = flow["nodes"]
+        if name == "chat":
+            custom_reader = any(n.get("effect") == "ReadAttachment" or "ReadAttachment" in n.get("needs", ())
+                                for g in graphs.values() for n in g["nodes"].values())
+            flow["entry"] = "command"
+            del nodes["input"], nodes["output"]
+            nodes["route"]["edges"]["result"] = nodes["learn"]["edges"]["next"] = "end"
+            if not custom_reader:
+                nodes["attachment"].update(ref="ReadFileText", fields={"type": "Turn", "from": "file", "to": "attachment"})
+        if name == "little_agent":
+            flow["in"] = "Turn"
+            nodes["prompt"]["settings"] = dict(nodes["prompt"]["settings"], input_type="Turn", output_type="Turn",
+                                               system=AGENT_SYSTEM_TEMPLATE)
+        fold_cases(flow)
+
+
+def conversation_graph(*, components=True):
+    add_io = {"input": component("ChatInput", settings={"output_type": "Turn"}, next="command")} if components else {}
+    output = "output" if components else "end"
+    flow = graph("Turn", "Text", **add_io,
+        command=node("Apply", "conversation_commands", next="route"),
+        route=node("Case", "CommandReply", turn="attachment", result=output),
+        attachment=node("Perform", "ReadAttachment", next="agent"),
+        agent=dict(node("Apply", "little_agent", next="learn"), keep=True),
+        learn=node("Perform", "AgentRemember", next=output))
+    if components:
+        flow["nodes"]["output"] = component("ChatOutput", settings={"input_type": "Text", "output_type": "Text"},
+                                            next="end")
+    flow["nodes"]["end"] = node("Return")
+    return flow
 
 
 def upgrade_default_graphs(graphs):
@@ -207,7 +249,21 @@ def open_chat_graph(doc):
         graphs[dispatch] = tool_graph()
         for n in legacy:
             n.update(op="Apply", ref=name)
+    chat = graphs.get("chat", {})
+    if same_instructions(chat, conversation_graph(components=False)):
+        nodes = chat["nodes"]
+        updated = conversation_graph()
+        nodes["input"] = dict(updated["nodes"]["input"], xy=[32, 536])
+        nodes["output"] = dict(updated["nodes"]["output"], xy=[528, 536])
+        nodes["route"]["edges"]["result"] = "output"
+        nodes["learn"]["edges"]["next"] = "output"
+        chat["entry"] = "input"
+    agent = graphs.get("little_agent", {})
+    if same_instructions(agent, agent_graph("agent_tool", components=False)):
+        agent["nodes"]["prompt"] = agent_graph("agent_tool")["nodes"]["prompt"]
+        agent["entry"] = "prompt"
     doc["agent"] = agent_options(doc.get("agent", {}))
+    simplify_chat(graphs)
     return doc
 
 

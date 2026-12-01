@@ -1,7 +1,12 @@
 """Application vocabulary. The evaluator never imports slide-specific operations."""
 import json
 
+from .components import TYPES as COMPONENT_TYPES
+
 CHOICES = ("Split", "Stop")
+DECISION_PROMPT = 'Return JSON only: {"decision":"Split"} or {"decision":"Stop"}.'
+DECISION_SCHEMA = {"type": "object", "properties": {"decision": {"enum": list(CHOICES)}},
+                   "required": ["decision"]}
 SKILL = "全項目を元の順番で保持する。各項目が1枚に収まるなら Split、単一項目が上限を超えるなら Stop。"
 SAMPLE = {"titles": ["目的", "判断基準", "検証", "再利用"], "heights": [2, 2, 2, 1],
           "capacity": 4, "pages": [[0, 1, 2, 3]]}
@@ -54,13 +59,18 @@ def parse_model(pair):
     return tagged("invalid", draft)
 
 
+def fixed(draft):
+    return "Split" if max(draft["heights"]) <= draft["capacity"] else "Stop"
+
+
 # Nominal types have JSON validators. Sums and products are checked recursively.
 from .chat_types import (CHAT_EFFECTS, agent_state, chat_input, command_call, escape_slash, parse_slash,
                          start_tool, tool_output, tool_queue, tool_request, unknown_command)
 
-TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue, "ToolRequest": tool_request, "ToolArguments": lambda v: isinstance(v, dict),
+TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue, "ToolRequest": tool_request, "ToolArguments": COMPONENT_TYPES["JSON"],
          "Turn": chat_input, "AttachedTurn": lambda v: chat_input(v) and isinstance(v.get("attachment"), str), "Draft": valid_draft, "Checked": lambda d: valid_draft(d) and fits(d),
-         "Text": lambda s: isinstance(s, str), "Decision": lambda s: s in CHOICES, "CommandCall": command_call}
+         "Text": lambda s: isinstance(s, str), "Decision": lambda s: s in CHOICES, "CommandCall": command_call,
+         **COMPONENT_TYPES}
 SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
         "AgentReply": {"tools": "ToolQueue", "answer": "Text"},
         "ToolGate": {"ready": "ToolQueue", "confirm": "ToolQueue"},
@@ -74,14 +84,20 @@ SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
         "Action": {"split": "Draft", "stop": "Text"},
         "Outcome": {"accepted": "Checked", "stopped": "Text"}}
 
+# Guaranteed representations. Edges may pass these values to a more general input.
+PORT_BASES = {t: ("JSON",) for t in (
+    "Draft", "Turn", "AgentState", "ToolQueue", "ToolRequest", "CommandCall", "LoopState", "LoopItem", "Message", *SUMS)}
+PORT_BASES.update(Decision=("Text",), Checked=("Draft", "JSON"), Question=("Message", "JSON"))
+
 OPS = {
     "start_tool": ("ToolRequest", "ToolQueue", start_tool),
     "tool_output": ("AgentState", "Text", tool_output),
     "decline_tools": ("ToolQueue", "Text", lambda q: "ツール要求を実行せず終了しました（" + q["calls"][0]["name"] + "）"),
     "layout": ("Draft", "Review", review),
     "split": ("Draft", "Draft", split),
-    "fixed": ("Draft", "Decision", lambda d: "Split" if max(d["heights"]) <= d["capacity"] else "Stop"),
+    "fixed": ("Draft", "Decision", fixed),
     "parse": ("Draft*Text", "Parsed", parse_model),
+    "stop_decision": ("Draft", "Decision", lambda draft: "Stop"),
     "route": ("Draft*Decision", "Action", lambda p: tagged("split", p[0]) if p[1] == "Split"
               else tagged("stop", "修復を停止しました")),
     "accept": ("Checked", "Outcome", lambda d: tagged("accepted", d)),
@@ -95,5 +111,6 @@ OPS = {
     "unknown_command": ("CommandCall", "Text", unknown_command),
 }
 EFFECTS = {**CHAT_EFFECTS, "LittleAgent": ("AttachedTurn", "Text"), "Judge": ("Draft", "Decision"), "Human": ("Draft", "Decision"),
+           "LanguageModel": ("Message", "Message"), "HumanInput": ("Question", "Text"),
            "Model": ("Text", "Text"), "Recall": ("Draft", "Text"),
            "Retain": ("Outcome", "Outcome"), "Lean": ("Draft", "Review")}

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from harness_studio.adapters import dispatch
 from harness_studio.domain import SAMPLE, SKILL, fits
-from harness_studio.examples import example, graph, node
+from harness_studio.examples import component, example, graph, model_policies, node, upgrade_layout_graphs
 from harness_studio.kernel import Error
 from harness_studio.store import Store, KERNEL
 
@@ -33,6 +33,24 @@ class StudioTests(unittest.TestCase):
         r = self.run_policy("fixed_policy")
         self.assertEqual(r["state"]["value"]["value"]["pages"], [[0,1],[2,3]])
         self.assertEqual(self.store.replay(r["id"])["events"], 0)
+
+    def test_domain_outputs_connect_to_basic_inputs(self):
+        flow = graph("Checked", "Text",
+                     choose=node("Apply", "fixed", next="end"), end=node("Return"))
+        doc = {"main": "main", "graphs": {"main": flow}}
+        checked = self.run_policy("fixed_policy")["state"]["value"]["value"]
+        self.assertEqual(self.store.start(doc, checked, {})["state"]["value"], "Split")
+        flow["in"] = "JSON"
+        with self.assertRaises(Error):
+            KERNEL.validate(doc)
+
+        for original in ("ToolArguments", "JSON"):
+            flow = graph(original, "JSON", request=dict(node("Apply", "@tool_request", next="end"), tool="read_file"),
+                         end=node("Return"))
+            run = self.store.start({"main": "main", "graphs": {"main": flow}}, {"path": "note.txt"}, {})
+            self.assertEqual(run["state"]["value"], {"name": "read_file", "arguments": {"path": "note.txt"}})
+        self.assertFalse(KERNEL.connects("JSON", "ToolRequest"))
+        self.assertFalse(KERNEL.connects("Text", "Decision"))
 
     def test_python_overrides_branch_and_return_without_rerunning_on_replay(self):
         doc = {"main": "text", "graphs": {"text": graph("Text", "Text",
@@ -229,8 +247,79 @@ with patch("harness_studio.app.ThreadingHTTPServer.serve_forever", check_standal
         with patch.object(self.store, "adapter", side_effect=AssertionError):
             self.assertEqual(self.store.replay(r["id"])["events"], 2)
         good = self.run_policy("fallback_policy", model="fixture-valid")
+        self.assertEqual(good["state"]["events"][0]["op"], "LanguageModel")
         self.assertEqual(good["state"]["value"]["tag"], "accepted")
         self.assertEqual(self.run_policy("model_policy")["state"]["value"]["tag"], "stopped")
+
+    def test_if_else_and_structured_output_route_typed_values(self):
+        doc = {"main": "main", "graphs": {
+            "main": graph("JSON", "Text",
+                prompt=component("PromptTemplate", settings={"template": "{payload}"}, next="contains"),
+                contains=component("IfElse", settings={"input_type": "Message", "operator": "contains", "match": "NAME"},
+                                   true_result="structured", false_result="text"),
+                structured=component("StructuredOutput", settings={"schema": {"required": ["name"]}},
+                                     valid="parser", invalid="text"),
+                parser=component("Parser", settings={"template": "name={name}"}, next="text"),
+                text=component("TextOutput", next="end"), end=node("Return"))}}
+        for payload, expected in [({"name": "Studio"}, "name=Studio"), ({"other": 2}, '{"other": 2}'),
+                                  ("not valid JSON (name)", "not valid JSON (name)")]:
+            with self.subTest(payload=payload):
+                run = self.store.start(doc, {"payload": payload}, {})
+                self.assertEqual((run["state"]["status"], run["state"]["value"]), ("done", expected))
+
+    def test_loop_collects_transformed_rows_in_order(self):
+        doc = {"main": "main", "graphs": {
+            "main": graph("Text", "Table",
+                table=component("TypeConvert", settings={"input_type": "Text", "output_type": "Table"}, next="start"),
+                start=component("LoopStart", next="loop"), loop=component("Loop", item="row", done="end"),
+                row=dict(node("Apply", "transform", next="collect"), keep=True),
+                collect=component("LoopCollect", next="loop"), end=node("Return")),
+            "transform": graph("LoopItem", "JSON",
+                value=component("LoopValue", next="select"),
+                select=component("DataOperations", settings={"keys": ["id"]}, next="end"), end=node("Return"))}}
+        for raw, expected in [('[]', []), ('[{"id":2,"other":0},{"id":1}]', [{"id": 2}, {"id": 1}])]:
+            with self.subTest(raw=raw):
+                run = self.store.start(doc, raw, {})
+                self.assertEqual(self.store.replay(run["id"])["value"], expected)
+
+    def test_configured_human_input_replays_selected_action(self):
+        doc = {"main": "main", "graphs": {"main": graph("Text", "Text",
+            text=component("TextInput", next="question"),
+            question=component("Question", settings={"actions": ["続ける", "中断"]}, next="ask"),
+            ask=node("Perform", "HumanInput", next="end"), end=node("Return"))}}
+        run = self.store.start(doc, "作業を続けますか？", {})
+        pending = run["state"]["pending"]
+        self.assertEqual(pending["op"], "HumanInput")
+        with self.assertRaises(Error):
+            self.store.resume(run["id"], pending["step"], "Split")
+        finished = Store(self.path).resume(run["id"], pending["step"], "続ける")
+        self.assertEqual(finished["state"]["value"], "続ける")
+        self.assertEqual(self.store.replay(run["id"])["value"], "続ける")
+
+    def test_each_row_can_resume_and_replay_in_order(self):
+        doc = {"main": "loop", "graphs": {
+            "loop": graph("Table", "Table", rows=node("ForEach", "row", next="end"), end=node("Return")),
+            "row": graph("JSON", "JSON", prompt=component("PromptTemplate", settings={"template": "{name}"}, next="question"),
+                question=component("Question", settings={"actions": ["ok"]}, next="answer"),
+                answer=dict(node("Perform", "HumanInput", next="end"), save_as={"input": "question", "result": "reply"}),
+                end=node("Return"))}}
+        self.assertEqual(self.store.start(doc, [], {})["state"]["value"], [])
+        run = self.store.start(doc, [{"name": "A"}, {"name": "B"}], {})
+        for name in ("A", "B"):
+            pending = run["state"]["pending"]
+            self.assertEqual(pending["input"]["text"], name)
+            run = Store(self.path).resume(run["id"], pending["step"], "ok")
+        rows = self.store.replay(run["id"])["value"]
+        self.assertEqual([(r["question"]["text"], r["reply"]) for r in rows], [("A", "ok"), ("B", "ok")])
+
+    def test_upgrade_layout_graphs_preserves_custom_instructions(self):
+        self.doc["graphs"].update(model_policies(components=False))
+        legacy = self.doc["graphs"]["model_policy"]["nodes"]["parse"]
+        legacy["python"] = "def run(value):\n    return continue_with(value)\n"
+        upgrade_layout_graphs(self.doc)
+        self.assertEqual(self.doc["graphs"]["fallback_policy"]["nodes"]["parse"]["component"], "StructuredOutput")
+        self.assertIs(self.doc["graphs"]["model_policy"]["nodes"]["parse"], legacy)
+        KERNEL.validate(self.doc)
 
     def test_harness_created_on_canvas_equivalent(self):
         g = self.doc["graphs"]["model_policy"]
@@ -245,7 +334,7 @@ with patch("harness_studio.app.ThreadingHTTPServer.serve_forever", check_standal
             if change == "type":
                 graph["check"]["edges"]["next"] = "split"
             elif change == "arm":
-                del graph["review"]["edges"]["ok"]
+                del graph["check"]["edges"]["ok"]
             elif change == "handler":
                 doc["graphs"]["harness"]["nodes"]["bind"]["handler"] = "work"
             else:
@@ -271,7 +360,7 @@ with patch("harness_studio.app.ThreadingHTTPServer.serve_forever", check_standal
 
     def test_dynamic_invalid_plan(self):
         prog = example()
-        del prog["graphs"]["work"]["nodes"]["review"]["edges"]["ok"]
+        del prog["graphs"]["work"]["nodes"]["check"]["edges"]["ok"]
         self.doc["main"] = "apply_plan"
         r = self.store.start(self.doc,[prog,SAMPLE],{})
         self.assertEqual(r["state"]["status"], "error")
@@ -286,13 +375,24 @@ with patch("harness_studio.app.ThreadingHTTPServer.serve_forever", check_standal
             dispatch("Retain",{"tag":"stopped","value":"test"},"rid",{})
             self.assertEqual(post.call_args.args[1]["items"][0]["document_id"],"rid")
 
+    def test_language_model_can_read_responses_api(self):
+        with patch.dict(os.environ, LLM_API="responses"), patch("harness_studio.adapters.post") as post:
+            post.return_value = {"status": "completed", "output": [
+                {"type": "reasoning"}, {"type": "message", "content": [{"type": "output_text", "text": "reply"}]}]}
+            value = {"text": "question", "history": [{"role": "assistant", "content": "earlier"}]}
+            self.assertEqual(dispatch("LanguageModel", value, "rid", {"model": "local"}),
+                             {"text": "reply", "role": "assistant"})
+            url, payload, _ = post.call_args.args
+            self.assertTrue(url.endswith("/responses"))
+            self.assertEqual([row["content"] for row in payload["input"]], ["earlier", "question"])
+
     def test_failed_adapter_retry_reuses_request_id(self):
         ids=[]
         def adapter(op, value, rid, settings):
             ids.append(rid)
             if len(ids)==1:
                 raise OSError("offline")
-            return '{"decision":"Split"}'
+            return {"text": '{"decision":"Split"}'}
         self.store = Store(self.path, adapter)
         r = self.run_policy("model_policy")
         self.assertEqual(r["state"]["status"],"error")

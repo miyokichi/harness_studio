@@ -87,6 +87,8 @@ class ChatTests(unittest.TestCase):
 
     def test_exported_graph_uses_active_profile_tools_and_confirmation(self):
         doc = chat_graph()
+        doc["graphs"]["little_agent"]["nodes"]["prompt"]["settings"]["template"] = "調査対象は「{message}」です。"
+        doc["graphs"]["little_agent"]["nodes"]["prompt"]["settings"]["system"] = "Tools={tools}; Skills={skills}"
         doc["agent"]["tools"] = []
         doc["agent"]["cli_tools"] = ["mcp__docs__search", "missing_tool"]
         file = self.root / "little-agent.graph.json"
@@ -107,7 +109,10 @@ class ChatTests(unittest.TestCase):
 
         def complete(model, messages, allowed):
             self.assertEqual(allowed.names(), [search.name])
+            self.assertTrue(messages[0].content.startswith("Tools="))
+            self.assertIn("Skills=", messages[0].content)
             if messages[-1].role == "user" and isinstance(messages[-1].content, str):
+                self.assertIn("調査対象は「資料を検索」です。", messages[-1].content)
                 return {"tool_calls": [{"id": str(i), "name": name}
                                        for i, name in enumerate((search.name, "list_dir", "missing_tool"))]}
             self.assertIn("検索結果", messages[-4].content)
@@ -311,6 +316,7 @@ class ChatTests(unittest.TestCase):
         doc = chat_graph()
         chat = doc["graphs"]["chat"]
         chat["nodes"]["command"] = dict(node("Perform", "AgentCommand", next="route"), xy=[15, 25])
+        chat["nodes"]["route"] = node("Case", "CommandReply", turn="attachment", result="end")
         doc["graphs"]["conversation_commands"] = chain("Text", "Text")
         run = self.store.start(doc, {"message": "普通の会話"}, self.settings)
         original = doc["graphs"]["conversation_commands"]

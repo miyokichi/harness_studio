@@ -6,7 +6,8 @@ import tempfile
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from .domain import SKILL, tagged
+from .components import model_messages
+from .domain import DECISION_PROMPT, SKILL, tagged
 
 ROOT = Path(__file__).resolve().parent
 
@@ -20,22 +21,37 @@ def post(url, payload, key=None):
         return json.load(reply)
 
 
+def language_model(message, settings, *, api=None):
+    mode = settings.get("model", "fixture-invalid")
+    if mode == "fixture-invalid":
+        return "判断できません"
+    if mode == "fixture-valid":
+        return '{"decision":"Split"}'
+    if mode != "local":
+        raise ValueError("unknown model adapter")
+    messages = model_messages(message, settings.get("skill", SKILL))
+    base = os.getenv("LLM_BASE_URL", "http://127.0.0.1:8080/v1").rstrip("/")
+    model = os.getenv("LLM_MODEL", "local-model")
+    key = os.getenv("LLM_API_KEY")
+    api = api if api is not None else os.getenv("LLM_API", "chat_completions")
+    if api == "chat_completions":
+        response = post(base + "/chat/completions", {"model": model, "temperature": 0, "messages": messages}, key)
+        return response["choices"][0]["message"]["content"]
+    if api == "responses":
+        response = post(base + "/responses", {"model": model, "input": messages}, key)
+        if response.get("status") not in (None, "completed"):
+            raise ValueError(f"Responses API: {response['status']}")
+        return "".join(content["text"] for item in response["output"] if item["type"] == "message"
+                       for content in item["content"] if content["type"] == "output_text")
+    raise ValueError("LLM_API must be chat_completions or responses")
+
+
 def dispatch(op, value, request_id, settings):
     if op == "Model":
-        mode = settings.get("model", "fixture-invalid")
-        if mode == "fixture-invalid":
-            return "判断できません"
-        if mode == "fixture-valid":
-            return '{"decision":"Split"}'
-        if mode != "local":
-            raise ValueError("unknown model adapter")
-        base = os.getenv("LLM_BASE_URL", "http://127.0.0.1:8080/v1").rstrip("/")
-        response = post(base + "/chat/completions", {
-            "model": os.getenv("LLM_MODEL", "local-model"), "temperature": 0,
-            "messages": [{"role":"system", "content":settings.get("skill", SKILL) +
-                          '\nReturn JSON only: {"decision":"Split"} or {"decision":"Stop"}.'},
-                         {"role":"user","content":value}]}, os.getenv("LLM_API_KEY"))
-        return response["choices"][0]["message"]["content"]
+        return language_model({"text": value, "system": DECISION_PROMPT, "use_run_skill": True},
+                              settings, api="chat_completions")
+    if op == "LanguageModel":
+        return {"text": language_model(value, settings), "role": "assistant"}
     if op in ("Recall", "Retain"):
         url = os.getenv("HINDSIGHT_URL", "http://127.0.0.1:8888").rstrip("/")
         bank = quote(os.getenv("HINDSIGHT_BANK", "harness-studio"), safe="")

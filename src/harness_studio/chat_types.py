@@ -1,15 +1,22 @@
 STUDIO_TOOLS = ("list_dir", "read_file")
+AGENT_SYSTEM_TEMPLATE = (
+    "{opening} Use tools when they help. Keep actions inside the configured workspace and explicitly allowed paths. "
+    "Prefer concise, practical answers.\n\nWorkspace: {workspace}\n\nReadable paths: {readable_paths}\n"
+    "Writable paths: {writable_paths}\n\nAvailable tools:\n{tools}\n\nRelevant skills:\n{skills}"
+    "{memory}{mcp}{schema}{instructions}"
+)
 CHAT_EFFECTS = {"ReadAttachment": ("Turn", "AttachedTurn"),
-                "AgentSkills": ("AttachedTurn", "AttachedTurn"),
-                "AgentRecall": ("AttachedTurn", "AttachedTurn"),
-                "AgentPrepare": ("AttachedTurn", "AgentStart"),
+                "ReadFileText": ("Text", "Text"),
+                "AgentSkills": ("Turn", "Turn"),
+                "AgentRecall": ("Turn", "Turn"),
+                "AgentPrepare": ("Turn", "AgentStart"),
                 "AgentModel": ("AgentState", "AgentReply"),
                 "AgentToolGate": ("ToolQueue", "ToolGate"),
                 "AgentApproveTool": ("ToolQueue", "ToolApproval"),
                 "AgentTool": ("ToolQueue", "AfterTool"),
                 "AgentSkipTool": ("ToolQueue", "AfterTool"),
                 "AgentValidate": ("Text", "Text"),
-                "AgentRemember": ("AttachedTurn*Text", "Text"),
+                "AgentRemember": ("Turn*Text", "Text"),
                 "AgentToolCatalog": ("Text", "Text"),
                 "AgentMcpResources": ("Text", "Text"),
                 "AgentCommand": ("Turn", "CommandReply"),
@@ -93,7 +100,7 @@ def chat_input(value):
         return False
     history = value.get("history", [])
     return (isinstance(value.get("message"), str) and bool(value["message"].strip())
-            and isinstance(value.get("file", ""), str) and isinstance(history, list)
+            and isinstance(value.get("file", ""), str) and isinstance(value.get("attachment", ""), str) and isinstance(history, list)
             and all(isinstance(m, dict) and m.get("role") in ("user", "assistant")
                     and isinstance(m.get("content"), str) for m in history))
 

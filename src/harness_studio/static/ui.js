@@ -26,11 +26,24 @@ const friendly = {chat:"チャット", little_agent:"little-agent", AgentPrepare
   route:"修復方法を振り分け", accept:"結果を受理", stop:"理由を返す", bad_model:"形式違反を報告",
   reject:"停止を選択", prompt:"入力を整形", remembered_prompt:"事例を入力に追加",
   Judge:"修復方法を要求", Human:"人間に質問", Model:"モデルに質問", Recall:"事例を検索",
+  LanguageModel:"Language Model · 言語モデル", HumanInput:"Human Input · 人の回答を待つ",
   Retain:"結果を記憶", Lean:"Lean で検証", Review:"検証結果で分岐", Parsed:"応答形式で分岐", Action:"修復方法で分岐"};
 const nameOf = x => friendly[x] || x;
+Object.assign(friendly,{ReadFileText:"ファイルの本文を読む",fixed:"最大項目高 ≤ ページ容量なら Split、超過なら Stop",
+  stop_decision:"Stop を返す",agent_tool:"承認付きでツールを実行"});
+const basicTypes=["Text","Message","JSON","Table"];
+const canonicalType=t=>t.replace(/\w+/g,word=>Object.hasOwn(meta.type_aliases,word)?meta.type_aliases[word]:word);
+const sameType=(a,b)=>canonicalType(a)===canonicalType(b);
+const connects=(from,to)=>sameType(from,to) || !!meta.port_bases[canonicalType(from)]?.includes(canonicalType(to));
 const graphName = x => doc.graphs[x]?.tool || doc.graphs[x]?.title || nameOf(x);
 const typeInfo = {
   Text:["テキスト","文字列。メッセージやモデルの回答などに使います。"],
+  Message:["メッセージ","text フィールドを持ち、話者や会話履歴を含められます。"],
+  JSON:["JSON オブジェクト","名前付きフィールドを持つ JSON オブジェクトです。"],
+  Table:["テーブル","各行を JSON オブジェクトで表した配列です。"],
+  LoopState:["ループ状態","処理対象と収集済みの結果を持ちます。"],
+  LoopItem:["ループ項目","現在の項目と収集済みの結果を持ちます。"],
+  Question:["質問","質問文と選択肢の一覧を持ちます。"],
   Draft:["ページ構成案","項目の見出し、高さ、ページへの割り当て、ページの高さ上限を持ちます。"],
   Checked:["検証済みのページ構成","高さと項目の割り当てが検証を通ったページ構成です。"],
   Decision:["修復の判断","ページを分割する Split、または修復を止める Stop を返します。"],
@@ -56,14 +69,25 @@ const branchNames = {
   AgentStart:{model:"モデルを呼ぶ",preview:"添付の原文を返す"},
   AgentReply:{tools:"ツール要求あり",answer:"最終回答"},
   ToolGate:{ready:"確認なしで実行",confirm:"人に確認"}, ToolApproval:{allow:"実行を許可",deny:"実行を拒否"},
-  CommandReply:{turn:"会話へ送る",result:"コマンドの回答"},
+  CommandReply:{turn:"通常のチャットに進む",result:"コマンドの回答"},
   CommandMode:{enabled:"有効",disabled:"無効"},
   CustomCommand:{found:"登録あり",missing:"未登録"},
   AfterTool:{model:"モデルに戻る",more:"残りのツールを実行",limit:"呼び出し上限"}
 };
-const typeName = type => Object.hasOwn(typeInfo,type) ? `${typeInfo[type][0]} (${type})` : type;
+function dataType(type){
+  const canonical=canonicalType(type);
+  if(basicTypes.includes(canonical))return canonical;
+  if(canonical.includes("*"))return "配列";
+  if(canonical.startsWith("Plan<"))return "JSON";
+  return meta.port_bases[canonical]?.find(t=>basicTypes.includes(t)) ?? canonical;
+}
+function typeName(type){
+  const shape=dataType(type), schema=canonicalType(type);
+  return shape===schema ? shape : `${shape}（形式 ${schema}）`;
+}
 function portName(input, key){
-  const label=key==="next" ? "次へ" : branchNames[input]?.[key];
+  const labels={next:"次へ",true_result:"条件に一致",false_result:"条件に不一致",item:"次の項目",done:"全件完了",valid:"形式が有効",invalid:"形式違反"};
+  const label=branchNames[input]?.[key] ?? labels[key];
   return label ? `${label} (${key})` : key;
 }
 function typeDescription(type){
@@ -92,13 +116,25 @@ function typeField(parent, title, types, value, change){
   const details=el("small",typeDescription(value));
   details.className="type-description";
   details.id="type-"+crypto.randomUUID();
-  const picker=select(types,value,type=>{
+  const picker=typePicker(types,value,type=>{
     details.textContent=typeDescription(type);
     change(type);
-  },typeName);
+  });
   picker.setAttribute("aria-describedby",details.id);
   field(parent,title,picker);
   parent.append(details);
+  return picker;
+}
+function typePicker(types,value,change){
+  types=types.filter(t=>t===value || !Object.hasOwn(meta.type_aliases,t) || !types.includes(canonicalType(t)));
+  const first=[...new Set([...basicTypes.filter(type=>types.includes(type)),value])];
+  const picker=select(first,value,type=>{
+    if(type==="@more"){
+      picker.replaceChildren(...[...new Set([...first,...types])].map(t=>new Option(typeName(t),t)));
+      picker.value=value;
+    }else change(type);
+  },typeName);
+  if(types.some(type=>!first.includes(type)))picker.add(new Option("その他の型を表示…","@more"));
   return picker;
 }
 function showProperties(section, focus=false){
@@ -210,8 +246,9 @@ function definitionFromInstruction(node, graph) {
   switch(node.op){
     case "Return":
       interpretation = {source:"exit", input:graph.out};
-      name = "グラフの出力 · " + graph.out;
+      name = "グラフの出力 · " + dataType(graph.out);
       break;
+    case "ForEach": interpretation={source:"each",target:ref};name="各行を処理 · "+graphName(ref);break;
     case "Case": interpretation = {source:"tags", target:ref}; break;
     case "MatchText":
       interpretation = {source:"match_text", input:node.input, field:node.field ?? "",
@@ -221,6 +258,7 @@ function definitionFromInstruction(node, graph) {
     case "Tag":
       interpretation = {source:"tag", target:ref, tag:node.tag};
       name = (branchNames[ref]?.[node.tag] ?? node.tag) + " として返す";
+      if(ref==="CommandReply")name=node.tag==="turn"?"通常のチャットに進む":"コマンドの回答を返す";
       break;
     case "Perform": interpretation = {source:"request", target:ref}; break;
     case "Handle":
@@ -230,6 +268,10 @@ function definitionFromInstruction(node, graph) {
     case "Apply":
       if(ref==="@plan")interpretation={source:"plan", input:node.arg, output:node.result, needs:node.needs ?? []};
       else if(ref==="@tool_request")interpretation={source:"tool_request", target:node.tool};
+      else if(ref==="@component"){
+        interpretation={source:"component",target:node.component,settings:node.settings ?? {}};
+        name=meta.components[node.component].label;
+      }
       else{
         interpretation={source:Object.hasOwn(meta.ops,ref)?"function":"graph", target:ref};
         if(interpretation.source==="graph")name=graphName(ref);
@@ -237,13 +279,22 @@ function definitionFromInstruction(node, graph) {
       break;
     default: throw Error("読み込めないノードがあります。"+node.op);
   }
-  const output = node.keep ? "withInput" : "value";
+  if(node.fields)interpretation.fields=node.fields;
+  if(node.save_as)interpretation.save_as=node.save_as;
+  const output = node.branches?"branches":node.keep ? "withInput" : "value";
   return {name: name+(node.keep?"（入力付き）":""), interpretation, output};
+}
+function componentPorts(id, settings){
+  const spec=meta.components[id], values={...spec.defaults,...settings};
+  const type=key=>key.startsWith("$")?values[key.slice(1)]:key;
+  return {input:type(spec.input),outputs:Object.fromEntries(Object.entries(spec.outputs).map(([port,key])=>
+    [port,values.ports?.[port]?.type??type(key)]))};
 }
 function resolveDefinition(definition) {
   const i = definition.interpretation;
   let instruction, input, output;
   switch(i.source){
+    case "each": return {instruction:{op:"ForEach",ref:i.target},input:"Table",outputs:{next:"Table"},result:"Table"};
     case "exit": return {instruction:{op:"Return"}, input:i.input, outputs:{}};
     case "tags": return {instruction:{op:"Case",ref:i.target}, input:i.target, outputs:meta.sums[i.target]};
     case "match_text":
@@ -260,6 +311,10 @@ function resolveDefinition(definition) {
     case "request":
       instruction={op:"Perform",ref:i.target};
       [input,output]=meta.effects[i.target];
+      if(i.fields){
+        instruction.fields=i.fields;
+        return {instruction,input:i.fields.type,result:i.fields.type,outputs:{next:i.fields.type}};
+      }
       break;
     case "graph":
       instruction=i.effect?{op:"Handle",ref:i.target,effect:i.effect,handler:i.handler}:{op:"Apply",ref:i.target};
@@ -271,10 +326,26 @@ function resolveDefinition(definition) {
       break;
     case "tool_request":
       instruction={op:"Apply",ref:"@tool_request",tool:i.target};
-      input="ToolArguments";output="ToolRequest";
+      input="JSON";output="ToolRequest";
       break;
+    case "component": {
+      const ports=componentPorts(i.target,i.settings);
+      instruction={op:"Apply",ref:"@component",component:i.target,settings:i.settings};
+      input=ports.input;
+      if(!Object.hasOwn(ports.outputs,"next"))return {instruction,...ports};
+      output=ports.outputs.next;
+      break;
+    }
   }
   const result=output;
+  if(i.save_as){
+    instruction.save_as=i.save_as;
+    return {instruction,input,result,outputs:{next:"JSON"}};
+  }
+  if(definition.output==="branches"){
+    instruction.branches=true;
+    return {instruction,input,result,outputs:meta.sums[result]};
+  }
   if(definition.output==="withInput"){
     instruction.keep=true;
     output=(input.includes("*")?"("+input+")":input)+"*"+output;
@@ -288,6 +359,12 @@ function addDefinition(definition){
 }
 function loadDefinitions(graphs=Object.values(doc.graphs)){
   doc.node_definitions ??= {};
+  for(const d of Object.values(doc.node_definitions)){
+    const i=d.interpretation;
+    if(i.source==="exit" && d.name==="グラフの出力 · "+i.input)d.name="グラフの出力 · "+dataType(i.input);
+    if(i.source==="tag" && i.target==="CommandReply" && i.tag==="turn" && d.name==="会話へ送る として返す")
+      d.name="通常のチャットに進む";
+  }
   const existing=new Map(Object.entries(doc.node_definitions).map(([id,d])=>[JSON.stringify(d),id]));
   for(const graph of graphs){
     for(const [id,node] of Object.entries(graph.nodes)){
@@ -317,8 +394,8 @@ function runtimeDocument(forSave=false){
     const nodes=Object.create(null);
     for(const [id,node] of Object.entries(graph.nodes)){
       const {instruction,input}=resolveDefinition(node_definitions[node.definition]);
-      if(instruction.op==="Return" && input!==graph.out){
-        throw Error(name+"/"+id+" の出力には "+graph.out+" 型が必要です");
+      if(instruction.op==="Return" && !sameType(input,graph.out)){
+        throw Error(name+"/"+id+" の出力には "+typeName(graph.out)+" が必要です");
       }
       nodes[id]={...instruction,edges:node.edges,xy:node.xy};
       if(Object.hasOwn(node,"python"))nodes[id].python=node.python;
@@ -351,7 +428,9 @@ function branchLabel(i, input, key){
     const {values}=i.rules.find(rule=>rule.label===key);
     return values.map(value=>value || '""').join("、");
   }
-  return branchNames[input]?.[key] ?? key;
+  const result= i.source==="request"?meta.effects[i.target]?.[1]:
+    i.source==="graph"?doc.graphs[i.target]?.out:i.source==="function"?meta.ops[i.target]?.[1]:input;
+  return branchNames[result]?.[key] ?? branchNames[input]?.[key] ?? key;
 }
 function matchCondition(i, key){
   if(key==="otherwise")return "上の条件に一致しない";
@@ -399,7 +478,7 @@ function openContextMenu(target, x, y){
     item("ノード設定",()=>showProperties("inspector",true));
     item("定義を編集",()=>definitionDialog(node.definition));
     item("Python スクリプトを編集",()=>pythonDialog(node));
-    if(i.source==="graph")item("サブグラフを開く",()=>openSubgraph(i.target));
+    if(["graph","each"].includes(i.source))item("サブグラフを開く",()=>openSubgraph(i.target));
     if(i.handler)item("ハンドラを開く",()=>openSubgraph(i.handler));
     item("開始点にする",setStartNode);
     item("削除",removeNode,"danger");
@@ -422,7 +501,7 @@ function draw() {
   const graph=g(), nodes=graph.nodes;
   $("graphs").replaceChildren(...Object.keys(doc.graphs).map(k=>btn(graphName(k),()=>changeGraph(k),k===current?"active":"")));
   $("nodeDefinitions").replaceChildren(...definitionIds().map(id=>btn(doc.node_definitions[id].name,()=>definitionDialog(id))));
-  $("title").textContent=graphName(current);$("sig").textContent=graph.in+" → "+graph.out;
+  $("title").textContent=graphName(current);$("sig").textContent=dataType(graph.in)+" → "+dataType(graph.out);
   const main=select(Object.keys(doc.graphs),doc.main,x=>{doc.main=x;changeGraph(x);say("開始グラフを変更");},graphName);
   main.id="mainGraph";$("mainGraph").replaceWith(main);
   const area=$("nodes");area.replaceChildren();
@@ -438,7 +517,7 @@ function draw() {
     head.setAttribute("aria-controls","contextMenu");
     if(id===graph.entry)head.append(el("small","開始点"));
     if(n.python)head.append(el("small","Python"));
-    head.ondblclick=()=>{if(interpretation.source==="graph")openSubgraph(interpretation.target);};
+    head.ondblclick=()=>{if(["graph","each"].includes(interpretation.source))openSubgraph(interpretation.target);};
     head.onpointerdown=e=>{
       if(e.button!==0)return;
       e.preventDefault();head.focus({preventScroll:true});selectNode(card);
@@ -461,23 +540,28 @@ function draw() {
     };
     const [input,outputs]=sig(n), ports=el("div");ports.className="ports";
     if(interpretation.source==="match_text")ports.classList.add("match-ports");
-    const pin=btn(input,()=>{
+    const pin=btn(dataType(input),()=>{
       if(!armed){selectNode(card);return;}
       const [source,key]=armed, expected=sig(nodes[source])[1][key];
-      if(expected!==input){say(expected+" → "+input+" は接続できません",true);return;}
+      if(!connects(expected,input)){say(typeName(expected)+" → "+typeName(input)+" は接続できません",true);return;}
       nodes[source].edges[key]=id;armed=null;draw();say("接続しました");
     },"port in");
     pin.dataset.input=id;
-    pin.title="入力 · "+typeName(input);
+    if(interpretation.fields)pin.prepend(el("span","入力元 · "+interpretation.fields.from));
+    pin.title=[interpretation.fields && "入力元 · "+interpretation.fields.from,"入力型 · "+typeName(input)].filter(Boolean).join(" ／ ");
     pin.setAttribute("aria-label",pin.title);
     ports.append(pin);
     const outs=el("div");outs.className="outs";
     for(const [key,type] of Object.entries(outputs)){
-      const text=key==="next" && interpretation.source!=="match_text"?type:branchLabel(interpretation,input,key);
-      const port=btn(text,()=>{armed=armed?.[0]===id&&armed[1]===key?null:[id,key];draw();},"port out");
+      const values=interpretation.save_as;
+      const fieldLabel=values ? values.input+"・"+values.result : interpretation.fields?.to;
+      const branch=key!=="next" || interpretation.source==="match_text";
+      const label=branch ? "分岐 · "+branchLabel(interpretation,input,key) : fieldLabel ? "出力先 · "+fieldLabel : "";
+      const port=btn(dataType(type),()=>{armed=armed?.[0]===id&&armed[1]===key?null:[id,key];draw();},"port out");
+      if(label)port.prepend(el("span",label));
       port.dataset.output=id;port.dataset.key=key;
-      const label=interpretation.source==="match_text"?matchCondition(interpretation,key):portName(input,key);
-      port.title=`出力 · ${label} · ${typeName(type)}`;
+      const condition=interpretation.source==="match_text"?matchCondition(interpretation,key):label;
+      port.title=[condition,"出力型 · "+typeName(type)].filter(Boolean).join(" ／ ");
       port.setAttribute("aria-label",port.title);
       if(armed?.[0]===id&&armed[1]===key)port.classList.add("armed");
       outs.append(port);
@@ -512,17 +596,17 @@ function definitionIds(){
 function compatibleDefinitions(){
   return definitionIds().filter(id=>{
     const i=doc.node_definitions[id].interpretation;
-    return i.source!=="exit" || i.input===g().out;
+    return i.source!=="exit" || sameType(i.input,g().out);
   });
 }
 function outputTypes(outputs){
-  return Object.entries(outputs).map(([port,type])=>port==="next" ? type : `${port} ${type}`).join(" / ");
+  return [...new Set(Object.values(outputs).map(dataType))].join(" / ");
 }
 function definitionPicker(ids, id, change){
   return select(ids,id,change,key=>{
     const definition=doc.node_definitions[key];
     const {input,outputs}=resolveDefinition(definition);
-    return `${definition.name} · ${input} → ${outputTypes(outputs) || "グラフの結果"}`;
+    return `${definition.name} · ${dataType(input)} → ${outputTypes(outputs) || "グラフの結果"}`;
   });
 }
 function retainCompatibleWires(graph){
@@ -530,7 +614,7 @@ function retainCompatibleWires(graph){
     const outputs=sig(node)[1];
     for(const [port,target] of Object.entries(node.edges)){
       if(!Object.hasOwn(outputs,port) || !graph.nodes[target] ||
-         outputs[port]!==sig(graph.nodes[target])[0]){
+         !connects(outputs[port],sig(graph.nodes[target])[0])){
         delete node.edges[port];
       }
     }
@@ -551,22 +635,34 @@ function inspect(){
   }));
   panel.append(btn("定義を編集",()=>definitionDialog(n.definition)));
   panel.append(btn("Python スクリプトを編集",()=>pythonDialog(n)));
-  panel.append(el("p","入力型 · "+typeName(input)));
-  if(i.source==="exit")panel.append(el("p","グラフが返す型 · "+typeName(input)));
+  if(n.python || ["function","component","request"].includes(i.source)){
+    const details=el("details"), code=el("pre");
+    details.append(el("summary","実行する Python を表示"),code);panel.append(details);
+    details.ontoggle=async()=>{
+      if(!details.open || code.textContent)return;
+      try{code.textContent=n.python ?? (await api("node-source",{source:i.source,target:i.target})).code;}
+      catch(error){code.textContent=error.message;}
+    };
+  }
+  if(i.fields)panel.append(el("p",i.fields.from+" → "+nameOf(i.target)+" → "+i.fields.to));
+  if(i.save_as)panel.append(el("p","入力 → "+i.save_as.input+" ／ 結果 → "+i.save_as.result));
+  panel.append(el("p","入力型 · "+dataType(input)));
+  if(dataType(input)!==canonicalType(input))panel.append(el("small","入力の形式 · "+canonicalType(input)+"　"+typeDescription(input)));
+  if(i.source==="exit")panel.append(el("p","グラフが返す型 · "+dataType(input)));
   if(i.source==="request" && i.target==="AgentPrepare")panel.append(btn("エージェント設定を開く",()=>showProperties("agentSettings",true)));
-  if(i.source==="graph")panel.append(btn("サブグラフを開く",()=>openSubgraph(i.target)));
+  if(["graph","each"].includes(i.source))panel.append(btn("サブグラフを開く",()=>openSubgraph(i.target)));
   if(i.handler)panel.append(btn("ハンドラを開く",()=>openSubgraph(i.handler)));
   if(i.source==="match_text"){
     panel.append(el("p",`${i.field || "入力全体"}${i.trim ? "（前後の空白を除いて比較）" : ""}を上から照合し、最初に一致した端子に入力を渡します。`));
   }
   for(const [port,type] of Object.entries(outputs)){
-    const ids=Object.keys(g().nodes).filter(k=>sig(g().nodes[k])[0]===type);
-    const label=i.source==="match_text"?matchCondition(i,port):portName(input,port);
-    field(panel,`接続先 · ${label} · ${typeName(type)}`,
+    const ids=Object.keys(g().nodes).filter(k=>connects(type,sig(g().nodes[k])[0]));
+    const label=port==="next" && i.source!=="match_text"?"次へ":branchLabel(i,input,port);
+    field(panel,`接続先 · ${label} ／ 出力型 · ${dataType(type)}`,
       select(["",...ids],n.edges[port]||"",target=>{
         if(target)n.edges[port]=target;else delete n.edges[port];
         draw();
-      },target=>target ? `${doc.node_definitions[g().nodes[target].definition].name} · ${type} 入力 · ${target}` : "未接続"));
+      },target=>target ? `${doc.node_definitions[g().nodes[target].definition].name} · ${typeName(sig(g().nodes[target])[0])} 入力 · ${target}` : "未接続"));
     if(!ids.length)panel.append(el("small","この型を受け取るノードがありません。"));
   }
   const actions=el("div");actions.className="actions";
@@ -602,21 +698,27 @@ function newProjectDialog(){
     location.href="/?project="+encodeURIComponent(project);
   });
 }
-function pythonDialog(node){
+async function pythonDialog(node){
   const definition=doc.node_definitions[node.definition];
+  const i=definition.interpretation;
+  let initial=node.python;
+  if(!initial && i.source==="function" && i.target==="fixed"){
+    const source=await api("node-source",{source:i.source,target:i.target});
+    initial=source.code.replace(/^def fixed\(/,"def run(");
+  }
   const {instruction,input,outputs,result}=resolveDefinition(definition);
   const {area,show}=creator("Python スクリプトを編集","適用");
-  area.append(el("p",definition.name+" · 入力 "+input));
-  if(instruction.op==="Case" || instruction.op==="MatchText"){
-    const ports=Object.entries(outputs).map(([port,type])=>port+" → "+type).join(" ／ ");
+  area.append(el("p",definition.name+" · 入力型 "+typeName(input)));
+  if(instruction.op==="Case" || instruction.op==="MatchText" || (Object.keys(outputs).length && !Object.hasOwn(outputs,"next"))){
+    const ports=Object.entries(outputs).map(([port,type])=>port+" → "+typeName(type)).join(" ／ ");
     area.append(el("p",'分岐を指定するには {"port": "端子ID", "value": 値} を返します。 '+ports));
   }else{
-    area.append(el("p","置き換える結果の型 · "+(result ?? input)));
+    area.append(el("p","置き換える結果の型 · "+typeName(result ?? input)));
   }
   area.append(el("p","continue_with(value) を返すと、その値を入力にして元の処理へ進みます。"));
   const code=el("textarea");code.className="python-source";code.rows=12;
   code.spellcheck=false;code.autocapitalize="off";
-  code.value=node.python ?? "def run(value):\n    return continue_with(value)\n";
+  code.value=initial ?? "def run(value):\n    return continue_with(value)\n";
   field(area,"Python スクリプト",code);
   const remove=btn("スクリプトを外す",()=>{code.value="";code.focus();});
   area.append(remove,el("small","「適用」でこのノードに反映し、画面上部の「保存」でプロジェクトに記録します。"));
@@ -632,21 +734,32 @@ function pythonDialog(node){
     say("Python スクリプトの変更を反映しました");
   });
 }
-function interpretationPicker(value, change){
+function interpretationPicker(value, change, expanded=false){
   const picker=el("select"), choices=[];
   function group(label, source, targets){
     const set=el("optgroup");set.label=label;
     for(const [target,title] of targets){
+      if(!expanded && !(source===value.source && target===value.target)){
+        if(["tags","tag","plan","function","match_text"].includes(source))continue;
+        if(source==="component" && ["LoopStart","Loop","LoopValue","LoopCollect","TextInput","TextOutput"].includes(target))continue;
+        if(source==="request" && !["LanguageModel","HumanInput","ReadFileText"].includes(target))continue;
+      }
       const option=el("option",title);
       option.value=String(choices.length);
       if(source===value.source && target===value.target)option.selected=true;
       choices.push({source,target});
       set.append(option);
     }
-    picker.append(set);
+    if(set.children.length)picker.append(set);
   }
-  const signatures=(entries,label=nameOf)=>entries.map(([key,[input,output]])=>[key,`${label(key)} · ${input} → ${output}`]);
+  const signatures=(entries,label=nameOf)=>entries.map(([key,[input,output]])=>[key,`${label(key)} · ${dataType(input)} → ${dataType(output)}`]);
+  group("基本コンポーネント","component",Object.entries(meta.components).map(([key,spec])=>{
+    const {input,outputs}=componentPorts(key,{});
+    return [key,`${spec.label} · ${dataType(input)} → ${outputTypes(outputs)}`];
+  }));
   group("登録関数","function",signatures(Object.entries(meta.ops)));
+  const rows=Object.entries(doc.graphs).filter(([,g])=>connects("JSON",g.in) && connects(g.out,"JSON"));
+  group("繰り返し","each",[...rows.map(([key])=>[key,"各行を処理 · "+graphName(key)]),["","各行を処理 · 行のグラフを作成"]]);
   group("要求","request",signatures(Object.entries(meta.effects)));
   group("サブグラフ","graph",signatures(Object.entries(doc.graphs).map(([key,graph])=>[key,[graph.in,graph.out]]),graphName));
   group("タグ付きの値","tags",Object.entries(meta.sums).map(([key,branches])=>
@@ -656,13 +769,68 @@ function interpretationPicker(value, change){
   group("手順","plan",[[undefined,"入力された手順を実行"]]);
   if(value.source==="tool_request")group("ツール","tool_request",[[value.target,`ツール名を付ける · ${value.target}`]]);
   group("グラフの出力","exit",[[undefined,"グラフの結果として返す"]]);
-  picker.onchange=()=>change(choices[Number(picker.value)]);
+  if(!expanded)picker.add(new Option("その他の処理を表示…","@more"));
+  picker.onchange=()=>{
+    if(picker.value!=="@more")return change(choices[Number(picker.value)]);
+    const all=interpretationPicker(value,change,true);
+    all.setAttribute("aria-label","処理");picker.replaceWith(all);all.focus();
+  };
   return picker;
+}
+const componentSettingLabels={
+  input_type:"入力型",output_type:"出力型",template:"テンプレート",system:"システムプロンプト",
+  target:"テンプレート結果を書き込むフィールド",use_run_skill:"実行設定の Skill をシステムプロンプトに加える",
+  role:"話者（空欄は全員）",mode:"テキスト化の方法",separator:"行の区切り",operation:"操作",
+  schema:"JSON Schema",path:"フィールドのパス（JSON 配列）",keys:"対象のキー（JSON 配列）",
+  ports:"各端子から渡すフィールド（type と path）",
+  fields:"フィールドの設定（JSON オブジェクト）",field:"照合する列",value:"照合する値（JSON）",
+  operator:"比較方法",match:"比較する文字列",trim:"前後の空白を除く",case_sensitive:"大文字・小文字を区別する",
+  true_result:"一致時に返すテキスト（JSON 文字列、null は元の値）",
+  false_result:"不一致時に返すテキスト（JSON 文字列、null は元の値）",
+  actions:"回答の選択肢（JSON 配列）"
+};
+function componentSettings(behavior, interpretation, refresh){
+  const spec=meta.components[interpretation.target], settings=interpretation.settings;
+  if(Object.hasOwn(spec.defaults,"template")){
+    behavior.append(el("small","{フィールド名} で値を埋め込みます。{input} は入力全体です。"));
+  }
+  if(interpretation.target==="DataOperations"){
+    behavior.append(el("small",'get は ["名前", 0] のようなパス、map は {"列名": ["参照元"]} のような設定を使います。'));
+  }
+  for(const [key,defaultValue] of Object.entries(spec.defaults)){
+    const value=Object.hasOwn(settings,key)?settings[key]:defaultValue, label=componentSettingLabels[key]??key;
+    let control;
+    if(spec.choices[key] || key.endsWith("_type")){
+      const types=spec.choices[key] ?? [...new Set([...meta.types,
+        ...Object.values(doc.graphs).flatMap(graph=>[graph.in,graph.out]), value,
+        ...Object.values(doc.node_definitions).flatMap(definition=>{
+          const {input,outputs}=resolveDefinition(definition);
+          return [input,...Object.values(outputs)];
+        })].filter(Boolean))];
+      const names=key.endsWith("_type")?typeName:option=>option||"全員";
+      const update=next=>{settings[key]=next;refresh(label);};
+      control=key.endsWith("_type")?typePicker(types,value,update):select(types,value,update,names);
+    }else if(typeof defaultValue==="boolean"){
+      control=el("input");control.type="checkbox";control.checked=value;
+      control.onchange=()=>{settings[key]=control.checked;};
+    }else if(typeof defaultValue==="string"){
+      control=el(["template","system","separator"].includes(key)?"textarea":"input");
+      control.value=value;
+      control.oninput=()=>{settings[key]=control.value;};
+    }else{
+      control=el("textarea");control.rows=2;control.value=JSON.stringify(value,null,2);
+      control.oninput=()=>{
+        try{settings[key]=JSON.parse(control.value);control.setCustomValidity("");}
+        catch{control.setCustomValidity("有効な JSON で入力してください");}
+      };
+    }
+    field(behavior,label,control);
+  }
 }
 function definitionDialog(id){
   const original=doc.node_definitions[id];
   const draft=original?structuredClone(original):{
-    name:"",interpretation:{source:"function",target:Object.keys(meta.ops)[0]},output:"value"
+    name:"",interpretation:{source:"component",target:"PromptTemplate",settings:{}},output:"value"
   };
   const {area,show}=creator(original?"ノード定義を編集":"ノード定義を作成",original?"更新":"作成");
   const name=el("input");name.value=draft.name;
@@ -692,6 +860,12 @@ function definitionDialog(id){
       if(value.source==="match_text")Object.assign(value,{input:"Text",field:"",trim:false,
         rules:[{label:"match",mode:"exact",values:[""]}]});
       if(value.source==="tag")value.tag=Object.keys(meta.sums[value.target])[0];
+      if(value.source==="each" && !name.value.trim())name.value="各行を処理";
+      if(value.source==="request" && meta.sums[meta.effects[value.target][1]])draft.output="branches";
+      if(value.source==="component"){
+        value.settings={};
+        if(!name.value.trim() || name.value===meta.components[i.target]?.label)name.value=meta.components[value.target].label;
+      }
       refresh("処理");
     }));
     if(i.source==="tag"){
@@ -744,7 +918,7 @@ function definitionDialog(id){
       }));
       if(i.effect){
         const [a,b]=meta.effects[i.effect];
-        const handlers=Object.keys(doc.graphs).filter(key=>doc.graphs[key].in===a && doc.graphs[key].out===b);
+        const handlers=Object.keys(doc.graphs).filter(key=>sameType(doc.graphs[key].in,a) && sameType(doc.graphs[key].out,b));
         if(!handlers.includes(i.handler))i.handler=handlers[0];
         field(behavior,"ハンドラ",select(["",...handlers],i.handler||"",handler=>{i.handler=handler;}));
       }
@@ -757,10 +931,28 @@ function definitionDialog(id){
       needs.onchange=()=>{i.needs=[...needs.selectedOptions].map(option=>option.value);};
       field(behavior,"呼び出し元が処理する要求",needs);
     }
-    if(i.source==="tags" || i.source==="match_text"){
+    if(i.source==="component")componentSettings(behavior,i,refresh);
+    if(i.source==="request" && meta.effects[i.target].every(t=>t==="Text")){
+      const bind=el("input");bind.type="checkbox";bind.checked=!!i.fields;
+      bind.onchange=()=>{if(bind.checked)i.fields={type:"Turn",from:"file",to:"attachment"};else delete i.fields;
+        delete i.save_as;draft.output="value";refresh();};
+      field(behavior,"フィールドを読み書きする",bind);
+      if(i.fields){
+        field(input,"入力レコード",select(["Turn","Message","JSON"],i.fields.type,t=>{i.fields.type=t;refresh();}));
+        for(const [key,title] of [["from","入力元"],["to","結果の保存先"]]){
+          const box=el("input");box.value=i.fields[key];box.oninput=()=>{i.fields[key]=box.value;};field(behavior,title,box);
+        }
+      }
+    }
+    if(meta.sums[signature.result]){
+      const branches=el("input");branches.type="checkbox";branches.checked=draft.output==="branches";
+      branches.onchange=()=>{draft.output=branches.checked?"branches":"value";delete i.save_as;refresh();};
+      field(output,"結果ごとに出力端子を作る",branches);
+    }
+    if(i.source==="tags" || i.source==="match_text" || draft.output==="branches" || (i.source==="component" && !Object.hasOwn(signature.outputs,"next"))){
       for(const [tag,type] of Object.entries(signature.outputs)){
-        const label=i.source==="match_text" && tag==="otherwise"?"一致なし":portName(signature.input,tag);
-        output.append(el("p",`${label} · ${typeName(type)}`));
+        const label=branchLabel(i,signature.input,tag);
+        output.append(el("p",`分岐 · ${label} ／ 出力型 · ${typeName(type)}`));
       }
     }else if(i.source==="exit"){
       output.append(el("p",`グラフの結果 · ${typeName(signature.input)}`));
@@ -768,16 +960,41 @@ function definitionDialog(id){
       output.append(el("p",`${portName(signature.input,"next")} · ${typeName(signature.outputs.next)}`));
       const keep=el("input");keep.type="checkbox";keep.checked=draft.output==="withInput";
       keep.onchange=()=>{draft.output=keep.checked?"withInput":"value";refresh();};
-      field(output,"出力に入力値を添える",keep);
+      if(["graph","request","component","function"].includes(i.source) && !i.fields){
+        const named=el("input");named.type="checkbox";named.checked=!!i.save_as;
+        named.onchange=()=>{if(named.checked)i.save_as={input:"input",result:"result"};else delete i.save_as;
+          draft.output="value";refresh();};
+        field(output,"入力と結果を名前付きで渡す",named);
+        if(i.save_as){
+          for(const [key,title] of [["input","入力のフィールド名"],["result","結果のフィールド名"]]){
+            const box=el("input");box.value=i.save_as[key];box.oninput=()=>{i.save_as[key]=box.value;};field(output,title,box);
+          }
+        }
+      }
+      if(i.source!=="each" && !i.fields && !i.save_as)field(output,"出力に入力値を添える",keep);
     }
     if(focusLabel)area.querySelector(`select[aria-label="${focusLabel}"]`)?.focus();
   }
   refresh();
   if(original)area.append(el("p","更新は、この定義を使うすべてのノードに反映されます。"));
-  show(()=>{
+  show(async()=>{
     draft.name=name.value.trim();
     if(!draft.name)throw Error("定義名を入力してください");
     const i=draft.interpretation;
+    if(i.save_as && (!i.save_as.input.trim() || !i.save_as.result.trim() || i.save_as.input===i.save_as.result))
+      throw Error("入力と結果には異なるフィールド名を指定してください");
+    if(i.source==="each" && !i.target){
+      let key="process_row", index=1;
+      while(doc.graphs[key])key="process_row_"+(++index);
+      i.target=key;
+      const row={in:"JSON",out:"JSON",entry:"end",nodes:{end:{op:"Return",edges:{}}}};
+      doc.graphs[key]=row;loadDefinitions([row]);
+    }
+    if(i.source==="component"){
+      const invalid=behavior.querySelector(":invalid");
+      if(invalid)throw Error(invalid.validationMessage);
+      await api("check-component",{node:resolveDefinition(draft).instruction});
+    }
     if(i.effect && !i.handler)throw Error("要求を処理するハンドラを選んでください");
     if(i.source==="match_text"){
       if(Boolean(i.field)===(i.input==="Text")){
@@ -800,7 +1017,7 @@ function definitionDialog(id){
     }
     if(original){
       const graphs=Object.values(doc.graphs).filter(graph=>Object.values(graph.nodes).some(node=>node.definition===id));
-      if(i.source==="exit" && graphs.some(graph=>graph.out!==i.input))throw Error("配置先のグラフの出力型と一致させてください");
+      if(i.source==="exit" && graphs.some(graph=>!sameType(graph.out,i.input)))throw Error("配置先のグラフの出力型と一致させてください");
       doc.node_definitions[id]=draft;
       for(const graph of graphs)retainCompatibleWires(graph);
       armed=null;
@@ -815,8 +1032,8 @@ function dialog(isGraph){
   const {area,show}=creator(isGraph?"グラフを追加":"ノードを追加","追加");
   if(isGraph){
     const id=el("input");id.placeholder="例 review_policy";field(area,"グラフID",id);
-    const a=typeField(area,"入力型",meta.types,"Draft",()=>{});
-    const b=typeField(area,"出力型",meta.types,"Decision",()=>{});
+    const a=typeField(area,"入力型",meta.types,"Text",()=>{});
+    const b=typeField(area,"出力型",meta.types,"Text",()=>{});
     show(()=>{
       const key=id.value.trim();
       if(!/^[A-Za-z][A-Za-z0-9_]*$/.test(key)||key in doc.graphs||key in meta.ops)throw Error("未使用の英数字IDを指定してください");
@@ -923,7 +1140,7 @@ function updateExecutionGraph(){
   if(view){
     const bindings=el("div");
     bindings.className="view-bindings";
-    bindings.append(el("small","メッセージ → "+input.message+" · "+graph.in));
+    bindings.append(el("small","メッセージ → "+input.message+" ／ 入力型 · "+dataType(graph.in)));
     const output=el("select");
     for(const [value,label] of Object.entries(outputs)) output.add(new Option(label,value));
     output.value=view.output;
@@ -1065,10 +1282,11 @@ function runControls(run, update){
     actions.append(btn("許可して実行",()=>reply("resume",{answer:"allow"})),btn("拒否",()=>reply("resume",{answer:"deny"})),
       btn("停止",()=>reply("cancel")));
     panel.append(actions);
-  }else if(state.status==="waiting" && state.pending.op==="Human"){
-    panel.append(el("strong","回答待ち"),el("pre",JSON.stringify(state.pending.input,null,1)));
+  }else if(state.status==="waiting" && ["Human","HumanInput"].includes(state.pending.op)){
+    const custom=state.pending.op==="HumanInput", value=state.pending.input;
+    panel.append(el("strong","回答待ち"),el("pre",custom?value.text:JSON.stringify(value,null,1)));
     const actions=el("div");actions.className="run-actions";
-    for(const answer of meta.choices)actions.append(btn(answer,()=>reply("resume",{answer})));
+    for(const answer of custom?value.actions:meta.choices)actions.append(btn(answer,()=>reply("resume",{answer})));
     panel.append(actions);
   }else if(state.status==="done"){
     if(run.settings.workspace===meta.workspace && typeof (run.conversation?.reply??state.value)==="string"){
@@ -1116,6 +1334,15 @@ function result(r){
     if(conversation.state.run?.id===next.id)conversation.updateRun(conversation.state,next);
     result(next);
   }));
+  for(const [index,call] of (r.model_calls??[]).entries()){
+    const details=el("details");
+    details.append(el("summary",`モデル入力 ${index+1} · ${call.graph} / ${call.node}`));
+    for(const m of call.messages){
+      details.append(el("strong",m.role),el("pre",typeof m.content==="string"?m.content:JSON.stringify(m.content,null,2)));
+      if(m.tool_calls?.length)details.append(el("pre",JSON.stringify(m.tool_calls,null,2)));
+    }
+    area.append(details);
+  }
   const trace=el("details");trace.append(el("summary","実行トレース"),el("h3","入力"),el("pre",JSON.stringify(r.input,null,2)),
     el("pre",s.trace.map(x=>x.join(" / ")).join("\n")),
     el("pre",JSON.stringify(s.events,null,2)));area.append(trace);

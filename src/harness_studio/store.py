@@ -9,17 +9,18 @@ from contextlib import contextmanager
 
 from .adapters import dispatch
 from .chat_types import agent_options
-from .domain import EFFECTS, OPS, TYPES, SUMS
+from .domain import EFFECTS, OPS, PORT_BASES, TYPES, SUMS
 from .kernel import Error, Kernel, digest
 from .python_nodes import PYTHON_EFFECT
 
-KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, set(EFFECTS) - {"Judge"})
+KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, set(EFFECTS) - {"Judge"}, PORT_BASES)
 BUILD = hashlib.sha256(b"".join(
     files(__package__).joinpath(name).read_bytes()
     for name in ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py",
-                 "chat_graph.py", "chat_types.py", "agent_runtime.py", "python_nodes.py", "lean/Contracts.lean")
+                 "chat_graph.py", "chat_types.py", "agent_runtime.py", "python_nodes.py", "components.py",
+                 "json_schema.py", "lean/Contracts.lean")
 )).hexdigest()
-HUMAN_EFFECTS = {"Human", "AgentApproveTool"}
+HUMAN_EFFECTS = {"Human", "AgentApproveTool", "HumanInput"}
 
 
 class Store:
@@ -90,6 +91,8 @@ class Store:
                 if answer not in ("allow", "deny"):
                     raise Error("ツールの許可または拒否を選んでください")
                 answer = {"tag": answer, "value": p["input"]}
+            if p["op"] == "HumanInput" and answer not in p["input"]["actions"]:
+                raise Error("質問に表示された選択肢を選んでください")
             KERNEL.reply(r["doc"], s, answer)
             r.pop("claim", None)
             r.pop("claimed_at", None)
