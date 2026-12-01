@@ -38,6 +38,8 @@ class Workspace:
             options["profile"] = profile_name
         if op == "AgentCommand" and (not options["commands"] or not value["message"].lstrip().startswith("/")):
             return {"tag": "turn", "value": value}
+        if op == "ReadCommandMode":
+            return {"tag": "enabled" if options["commands"] else "disabled", "value": value}
         if op == "AgentRemember" and not options["memory"]:
             return value[1]
 
@@ -45,9 +47,11 @@ class Workspace:
         from little_agent.graph import ChatEffects, read_attachment, turn_prompt
         from little_agent.tools import ToolContext
 
-        from .agent_runtime import agent_command, studio_agent, studio_config
+        from .agent_runtime import agent_command, custom_command, studio_agent, studio_config
 
         config = studio_config(self.root)
+        if op == "AgentCustomCommand":
+            return custom_command(config, value)
         if op == "ReadAttachment":
             return read_attachment(value, ToolContext(self.root, config.readable_paths, config.writable_paths))
         rid = request_id.rsplit("-", 1)[0]
@@ -65,8 +69,10 @@ class Workspace:
                 agent.logger.session_id = f"studio-{rid}"
             if stop.triggered:
                 raise Error("実行を停止しました")
-            if op == "AgentCommand":
-                return agent_command(agent, profile, value, options, settings.get("conversation", {}).get("previous_usage", {}))
+            if op in ("AgentCommand", "AgentBuiltinCommand"):
+                usage = settings.get("conversation", {}).get("previous_usage", {})
+                call = value if op == "AgentBuiltinCommand" else None
+                return agent_command(agent, profile, call["turn"] if call else value, options, usage, call=call)
             if op == "LittleAgent":
                 if mode == "demo" and value.get("file"):
                     return value["attachment"]

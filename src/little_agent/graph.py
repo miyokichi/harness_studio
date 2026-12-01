@@ -51,6 +51,8 @@ class ChatEffects:
         if op == "AgentCommand":
             # The CLI dispatches slash commands before sending the turn to its graph.
             return {"tag": "turn", "value": value}
+        if op == "ReadCommandMode":
+            return {"tag": "disabled", "value": value}
         if op == "ReadAttachment":
             config = self.agent.config
             context = ToolContext(config.workspace, config.readable_paths, config.writable_paths)

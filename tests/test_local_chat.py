@@ -264,6 +264,52 @@ class ChatTests(unittest.TestCase):
         fresh = send("list workspace", cleared["id"])
         self.assertEqual(fresh["input"]["history"], [])
 
+    def test_command_subgraph_routes_and_replays_edited_rules(self):
+        doc = dict(chat_graph(), main="conversation_commands")
+        doc["agent"]["commands"] = True
+        commands = self.root / "commands"
+        commands.mkdir()
+        template = commands / "greet.md"
+        template.write_text("Hello $ARGUMENTS", encoding="utf-8")
+
+        def send(message):
+            return self.store.start(doc, {"message": message, "file": "メモ.md"}, self.settings)
+
+        with patch.dict(os.environ, {"LITTLE_AGENT_COMMANDS_DIR": str(commands),
+                                     "LITTLE_AGENT_GLOBAL_COMMANDS_DIR": str(self.root / "global_commands")}):
+            for message, expected in (("ordinary", "ordinary"), ("  //help  ", "/help"), ("/GREET Ada", "Hello Ada")):
+                with self.subTest(message=message):
+                    self.assertEqual(send(message)["state"]["value"],
+                                     {"tag": "turn", "value": {"message": expected, "file": "メモ.md"}})
+
+            for message in ("/", "/HELP", "/?"):
+                with self.subTest(message=message):
+                    self.assertIn("Built-in commands:", send(message)["state"]["value"]["value"])
+            self.assertIn("Unknown command: /no_such_command", send("/no_such_command")["state"]["value"]["value"])
+
+            run = send("/greet Ada")
+            template.unlink()
+            self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
+
+            rules = doc["graphs"][doc["main"]]["nodes"]["prefix"]["rules"]
+            rules[0]["values"] = ["///"]
+            self.assertIn("Unknown command: //help", send("//help")["state"]["value"]["value"])
+            doc["agent"]["commands"] = False
+            self.assertEqual(send("/help")["state"]["value"]["value"]["message"], "/help")
+
+    def test_command_graph_upgrade_keeps_saved_runs_and_existing_subgraph(self):
+        doc = chat_graph()
+        chat = doc["graphs"]["chat"]
+        chat["nodes"]["command"] = dict(node("Perform", "AgentCommand", next="route"), xy=[15, 25])
+        doc["graphs"]["conversation_commands"] = chain("Text", "Text")
+        run = self.store.start(doc, {"message": "普通の会話"}, self.settings)
+        original = doc["graphs"]["conversation_commands"]
+        open_chat_graph(doc)
+        self.assertIs(doc["graphs"]["conversation_commands"], original)
+        self.assertEqual(chat["nodes"]["command"],
+                         dict(node("Apply", "conversation_commands_2", next="route"), xy=[15, 25]))
+        self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
+
     def test_published_graphs_and_connected_mcp_tool(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), App)
         server.workspace, server.store = self.workspace, self.store

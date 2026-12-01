@@ -46,7 +46,7 @@ def run_conversation(run):
     output = run["state"]["value"]
     binding = conversation["output"]
     control = next((event["answer"].get("control", {}) for event in reversed(run["state"]["events"])
-                    if event["op"] == "AgentCommand" and event["answer"].get("control")), {})
+                    if event["op"] in ("AgentCommand", "AgentBuiltinCommand") and event["answer"].get("control")), {})
     usage = {key: conversation.get("previous_usage", {}).get(key, 0) for key in USAGE_FIELDS}
     for event in run["state"]["events"]:
         if event["op"] == "AgentModel" and (measured := event["answer"].get("usage")):

@@ -47,6 +47,12 @@ footer{padding:8px 14px;color:var(--dim);font-size:12px;border-top:1px solid var
 .context-menu button{display:block;width:100%;padding:8px 10px;text-align:left;background:transparent;border:1px solid transparent}
 .context-menu button:hover,.context-menu button:focus-visible{background:#2c3d43;border-color:#48635c;outline:none}
 .context-menu button.danger{color:#ffbdab}
+.port{min-width:0;overflow-wrap:anywhere}
+.outs{min-width:0}
+.match-ports{display:block}
+.match-ports .port.out{text-align:right}
+.subgraph-link{display:block;width:100%;border:0;border-top:1px solid var(--line);border-radius:0 0 8px 8px;background:transparent;color:var(--mint);font-size:11px;text-align:left}
+.subgraph-link:hover,.subgraph-link:focus-visible{background:#263b38}
 
 @media(max-width:850px){.editor main{grid-template-columns:125px minmax(0,1fr)}.editor main>aside{padding:8px}}
 @media(max-width:600px){

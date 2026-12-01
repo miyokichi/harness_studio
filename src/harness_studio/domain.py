@@ -55,16 +55,19 @@ def parse_model(pair):
 
 
 # Nominal types have JSON validators. Sums and products are checked recursively.
-from .chat_types import CHAT_EFFECTS, agent_state, chat_input, start_tool, tool_output, tool_queue, tool_request
+from .chat_types import (CHAT_EFFECTS, agent_state, chat_input, command_call, escape_slash, parse_slash,
+                         start_tool, tool_output, tool_queue, tool_request, unknown_command)
 
 TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue, "ToolRequest": tool_request, "ToolArguments": lambda v: isinstance(v, dict),
          "Turn": chat_input, "AttachedTurn": lambda v: chat_input(v) and isinstance(v.get("attachment"), str), "Draft": valid_draft, "Checked": lambda d: valid_draft(d) and fits(d),
-         "Text": lambda s: isinstance(s, str), "Decision": lambda s: s in CHOICES}
+         "Text": lambda s: isinstance(s, str), "Decision": lambda s: s in CHOICES, "CommandCall": command_call}
 SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
         "AgentReply": {"tools": "ToolQueue", "answer": "Text"},
         "ToolGate": {"ready": "ToolQueue", "confirm": "ToolQueue"},
         "ToolApproval": {"allow": "ToolQueue", "deny": "ToolQueue"},
         "CommandReply": {"turn": "Turn", "result": "Text"},
+        "CommandMode": {"enabled": "Turn", "disabled": "Turn"},
+        "CustomCommand": {"found": "CommandReply", "missing": "CommandCall"},
         "AfterTool": {"model": "AgentState", "more": "ToolQueue", "limit": "Text"},
         "Review": {"ok": "Checked", "invalid": "Draft"},
         "Parsed": {"valid": "Decision", "invalid": "Draft"},
@@ -87,6 +90,9 @@ OPS = {
     "reject": ("Text", "Decision", lambda s: "Stop"),
     "prompt": ("Draft", "Text", lambda d: json.dumps(d, ensure_ascii=False)),
     "remembered_prompt": ("Draft*Text", "Text", lambda p: json.dumps({"draft": p[0], "past_cases": p[1]}, ensure_ascii=False)),
+    "parse_slash": ("Turn", "CommandCall", parse_slash),
+    "escape_slash": ("Turn", "Turn", escape_slash),
+    "unknown_command": ("CommandCall", "Text", unknown_command),
 }
 EFFECTS = {**CHAT_EFFECTS, "LittleAgent": ("AttachedTurn", "Text"), "Judge": ("Draft", "Decision"), "Human": ("Draft", "Decision"),
            "Model": ("Text", "Text"), "Recall": ("Draft", "Text"),

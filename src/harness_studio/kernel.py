@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import re
 from typing import Any, Callable
 
 
@@ -101,7 +102,29 @@ class Kernel:
             return g["out"], {}
         if op == "Case":
             return ref, self.sums[ref]
-        if op == "Perform":
+        if op == "MatchText":
+            a, rules = n["input"], n["rules"]
+            field = n.get("field", "")
+            if not self.known(a) or not isinstance(field, str) or type(n.get("trim", False)) is not bool:
+                raise Error("文字列分岐の入力を確認してください")
+            if bool(field) == (a == "Text"):
+                raise Error("Text は入力全体を比較します。レコードの入力には文字列フィールドを指定してください")
+            if not isinstance(rules, list) or not rules:
+                raise Error("文字列分岐に条件を追加してください")
+            outputs = {}
+            for rule in rules:
+                label, mode, values = rule["label"], rule["mode"], rule["values"]
+                if (not isinstance(label, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", label)
+                        or label == "otherwise" or label in outputs
+                        or mode not in ("exact", "prefix")
+                        or not isinstance(values, list) or not values or any(not isinstance(v, str) for v in values)):
+                    raise Error("文字列分岐の条件と出力名を確認してください")
+                outputs[label] = a
+            return a, dict(outputs, otherwise=a)
+        if op == "Tag":
+            b = ref
+            a = self.sums[b][n["tag"]]
+        elif op == "Perform":
             a, b = self.effects[ref]
         elif op == "Apply" and ref == "@plan":
             arg, b = n["arg"], n["result"]
@@ -210,6 +233,22 @@ class Kernel:
             return ReturnValue(caller)
         if op == "Case":
             return TakeBranch(node["edges"][value["tag"]], value["value"])
+        if op == "MatchText":
+            field = node.get("field")
+            subject = value
+            if field:
+                subject = value.get(field) if isinstance(value, dict) else None
+            if not isinstance(subject, str):
+                raise Error(f"文字列フィールドを取得できません: {field or '入力'}")
+            if node.get("trim"):
+                subject = subject.strip()
+            for rule in node["rules"]:
+                matches = subject in rule["values"] if rule["mode"] == "exact" else subject.startswith(tuple(rule["values"]))
+                if matches:
+                    return TakeBranch(node["edges"][rule["label"]], value)
+            return TakeBranch(node["edges"]["otherwise"], value)
+        if op == "Tag":
+            return CallFunction("Tag", lambda v: {"tag": node["tag"], "value": v}, ref)
 
         bundle, scope, target = s["bundle"], s["scope"], ref
         program = None

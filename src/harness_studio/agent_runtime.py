@@ -18,7 +18,7 @@ from little_agent.session import ChatSession
 from little_agent.skills.loader import SkillLoader
 from little_agent.tools import DelegateTaskTool, DelegateTasksTool, default_tools
 
-from .chat_types import STUDIO_TOOLS
+from .chat_types import STUDIO_TOOLS, unknown_command
 from .kernel import Error
 
 
@@ -109,7 +109,7 @@ def tool_library(config):
         for group, tools in groups]
 
 
-def agent_command(agent, profile, turn, options, usage):
+def agent_command(agent, profile, turn, options, usage, *, call=None):
     text = turn["message"].strip()
     if not options["profile_tools"]:
         agent.tools = agent.tools.restricted_to(set(options["tools"]))
@@ -125,9 +125,28 @@ def agent_command(agent, profile, turn, options, usage):
         return f"プロファイルを {name} に切り替えました"
 
     context.activate = activate
-    result = registry.dispatch(context, text)
+    if call is None:
+        result = registry.dispatch(context, text)
+        name = (text[1:].split(maxsplit=1) or [""])[0].lower()
+    else:
+        name = call["name"]
+        command = registry.builtins.get(registry.aliases.get(name, name) or "help")
+        if command is None:
+            return {"tag": "result", "value": unknown_command(call)}
+        result = command.handler(context, call["args"])
     if result.agent_prompt:
         return {"tag": "turn", "value": dict(turn, message=result.agent_prompt)}
-    if result.should_exit or (text[1:].split(maxsplit=1) or [""])[0].lower() == "clear":
+    if result.should_exit or name == "clear":
         control["clear"] = True
     return {"tag": "result", "value": result.output or "会話を終了しました", "control": control}
+
+
+def custom_command(config, call):
+    registry = CommandRegistry(config.commands_dir, config.global_commands_dir)
+    command = registry.custom.get(call["name"])
+    if command is None:
+        return {"tag": "missing", "value": call}
+    prompt = command.render(call["args"])
+    reply = ({"tag": "turn", "value": dict(call["turn"], message=prompt)} if prompt
+             else {"tag": "result", "value": "会話を終了しました"})
+    return {"tag": "found", "value": reply}

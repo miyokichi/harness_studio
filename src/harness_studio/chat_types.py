@@ -12,7 +12,10 @@ CHAT_EFFECTS = {"ReadAttachment": ("Turn", "AttachedTurn"),
                 "AgentRemember": ("AttachedTurn*Text", "Text"),
                 "AgentToolCatalog": ("Text", "Text"),
                 "AgentMcpResources": ("Text", "Text"),
-                "AgentCommand": ("Turn", "CommandReply")}
+                "AgentCommand": ("Turn", "CommandReply"),
+                "ReadCommandMode": ("Turn", "CommandMode"),
+                "AgentBuiltinCommand": ("CommandCall", "CommandReply"),
+                "AgentCustomCommand": ("CommandCall", "CustomCommand")}
 
 
 def names_option(options, key, default=None):
@@ -93,3 +96,21 @@ def chat_input(value):
             and isinstance(value.get("file", ""), str) and isinstance(history, list)
             and all(isinstance(m, dict) and m.get("role") in ("user", "assistant")
                     and isinstance(m.get("content"), str) for m in history))
+
+
+def command_call(value):
+    return (isinstance(value, dict) and chat_input(value.get("turn"))
+            and isinstance(value.get("name"), str) and isinstance(value.get("args"), str))
+
+
+def parse_slash(turn):
+    parts = turn["message"].strip()[1:].split(maxsplit=1)
+    return {"turn": turn, "name": parts[0].lower() if parts else "", "args": parts[1] if len(parts) > 1 else ""}
+
+
+def escape_slash(turn):
+    return dict(turn, message=turn["message"].strip()[1:])
+
+
+def unknown_command(call):
+    return f"Unknown command: /{call['name']}\nType /help to see available commands."

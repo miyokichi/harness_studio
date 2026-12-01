@@ -86,15 +86,54 @@ def tool_nodes(graphs, tool):
     return {"main": name, "graphs": added}
 
 
+def command_graph():
+    def match_text(input_type, field, *rules, otherwise, trim=False):
+        return dict(node("MatchText", otherwise=otherwise, **{label: target for label, _, _, target in rules}),
+                    input=input_type, field=field, trim=trim,
+                    rules=[{"label": label, "mode": mode, "values": values}
+                           for label, mode, values, _ in rules])
+
+    flow = graph("Turn", "CommandReply",
+        mode=node("Perform", "ReadCommandMode", next="enabled"),
+        enabled=node("Case", "CommandMode", enabled="prefix", disabled="continue_chat"),
+        prefix=match_text("Turn", "message",
+            ("escaped", "prefix", ["//"], "escape"),
+            ("slash", "prefix", ["/"], "parse"),
+            otherwise="continue_chat", trim=True),
+        escape=node("Apply", "escape_slash", next="continue_chat"),
+        parse=node("Apply", "parse_slash", next="name"),
+        name=match_text("CommandCall", "name",
+            ("help", "exact", ["", "help", "?"], "builtin"),
+            ("conversation", "exact", ["clear", "exit", "quit", "usage"], "builtin"),
+            ("agent", "exact", ["agent", "agents", "config", "skills", "tools", "mcp"], "builtin"),
+            ("memory", "exact", ["memory", "remember", "reload"], "builtin"),
+            otherwise="custom"),
+        builtin=node("Perform", "AgentBuiltinCommand", next="end"),
+        custom=node("Perform", "AgentCustomCommand", next="found"),
+        found=node("Case", "CustomCommand", found="end", missing="unknown"),
+        unknown=node("Apply", "unknown_command", next="reply"),
+        reply=dict(node("Tag", "CommandReply", next="end"), tag="result"),
+        continue_chat=dict(node("Tag", "CommandReply", next="end"), tag="turn"),
+        end=node("Return"))
+    for key, xy in {"mode": [24, 24], "enabled": [244, 24], "prefix": [464, 24],
+                    "escape": [684, 24], "continue_chat": [904, 24], "end": [1124, 24],
+                    "parse": [464, 208], "name": [684, 208], "builtin": [904, 184],
+                    "custom": [904, 334], "found": [1124, 334], "unknown": [904, 500],
+                    "reply": [1124, 500]}.items():
+        flow["nodes"][key]["xy"] = xy
+    return dict(flow, title="会話コマンドの分岐")
+
+
 def chat_graph():
     return {"main": "chat", "agent": agent_options({}), "graphs": {
         "chat": graph("Turn", "Text",
-            command=node("Perform", "AgentCommand", next="route"),
+            command=node("Apply", "conversation_commands", next="route"),
             route=node("Case", "CommandReply", turn="attachment", result="end"),
             attachment=node("Perform", "ReadAttachment", next="agent"),
             agent=dict(node("Apply", "little_agent", next="learn"), keep=True),
             learn=node("Perform", "AgentRemember", next="end"), end=node("Return")),
         "little_agent": agent_graph("agent_tool"),
+        "conversation_commands": command_graph(),
         "agent_tool": tool_graph(),
         "call_tool": dict(direct_tool_graph("agent_tool"), tool_bridge=True),
         "tool_catalog": chain("Text", "Text", ("Perform", "AgentToolCatalog")),
@@ -139,6 +178,15 @@ def open_chat_graph(doc):
     """Expand legacy calls in the editor copy while keeping saved runs intact."""
     graphs = doc["graphs"]
     upgrade_default_graphs(graphs)
+    command = graphs.get("chat", {}).get("nodes", {}).get("command", {})
+    if (command.get("op") == "Perform" and command.get("ref") == "AgentCommand"
+            and not any(n.get("effect") == "AgentCommand" for g in graphs.values() for n in g["nodes"].values())):
+        name, suffix = "conversation_commands", 2
+        while name in graphs:
+            name = f"conversation_commands_{suffix}"
+            suffix += 1
+        graphs[name] = command_graph()
+        command.update(op="Apply", ref=name)
     call = graphs.get("call_tool")
     if call is not None and call.get("entry") == "call" and call.get("nodes", {}).get("call", {}).get("ref") == "start_tool":
         call.setdefault("tool_bridge", True)
