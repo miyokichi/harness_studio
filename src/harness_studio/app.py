@@ -10,7 +10,7 @@ import webbrowser
 from .chat_graph import chat_graph, open_chat_graph, tool_nodes, validate_cli_graph
 from .chat_types import STUDIO_TOOLS, agent_options
 from .domain import CHOICES, EFFECTS, OPS, SAMPLE, SKILL, SUMS, TYPES
-from .examples import example
+from .examples import chain, example
 from .execution_views import (CONVERSATION_INPUTS, CONVERSATION_OUTPUTS, TURN_VIEW,
                               conversation_input, conversation_view, run_conversation, run_project)
 from .kernel import Error
@@ -19,7 +19,7 @@ from .slides import pptx_bytes
 from .store import HUMAN_EFFECTS, KERNEL, Store
 
 PACKAGE_DIR = Path(__file__).resolve().parent
-PROJECTS = {1: ("PPT レイアウト", example), 2: ("little-agent", chat_graph)}
+BUILTIN_PROJECTS = {1: ("PPT レイアウト", example), 2: ("little-agent", chat_graph)}
 TURN_SAMPLE = {"message": "ファイル一覧", "file": "", "history": []}
 SAMPLES = {"Draft": SAMPLE, "Text": "", "Turn": TURN_SAMPLE, "AttachedTurn": dict(TURN_SAMPLE, attachment=""),
            "ToolArguments": {}, "ToolRequest": {"name": "list_dir", "arguments": {"path": "."}}}
@@ -50,14 +50,43 @@ class App(BaseHTTPRequestHandler):
     def project_id(self):
         query = urlsplit(self.path).query
         project = int(parse_qs(query).get("project", [2 if query == "chat" else 1])[0])
-        if project not in PROJECTS:
+        if project in BUILTIN_PROJECTS:
+            return project
+        with self.server.store.transaction() as db:
+            row = db.execute("select 1 from project where id=?", (str(project),)).fetchone()
+        if row is None:
             raise Error("プロジェクトが見つかりません")
         return project
+
+    def project_titles(self):
+        titles = {i: title for i, (title, _) in BUILTIN_PROJECTS.items()}
+        with self.server.store.transaction() as db:
+            for project, raw in db.execute("select id, doc from project where id>? order by id", (max(BUILTIN_PROJECTS),)):
+                titles[project] = json.loads(raw)["title"]
+        return titles
+
+    def create_project(self, title):
+        if not isinstance(title, str) or not title.strip():
+            raise Error("プロジェクト名を入力してください")
+        doc = {"title": title.strip(), "main": "main", "graphs": {"main": chain("Text", "Text")}}
+        with self.server.store.transaction() as db:
+            highest = db.execute("select coalesce(max(id), 0) from project").fetchone()[0]
+            project = max(max(BUILTIN_PROJECTS), highest) + 1
+            db.execute("insert into project(id, doc) values (?, ?)", (project, json.dumps(doc)))
+        return {"project": project}
+
+    def save_project(self, project, doc):
+        with self.server.store.transaction() as db:
+            if project not in BUILTIN_PROJECTS:
+                raw = db.execute("select doc from project where id=?", (project,)).fetchone()[0]
+                doc = dict(doc, title=json.loads(raw)["title"])
+            db.execute("insert into project(id, doc) values (?, ?) on conflict(id) do update set doc=excluded.doc",
+                       (project, json.dumps(doc)))
 
     def graph_doc(self, project):
         with self.server.store.transaction() as db:
             row = db.execute("select doc from project where id=?", (project,)).fetchone()
-        doc = json.loads(row[0]) if row else PROJECTS[project][1]()
+        doc = json.loads(row[0]) if row else BUILTIN_PROJECTS[project][1]()
         if project == 2:
             open_chat_graph(doc)
             main = doc["graphs"][doc["main"]]
@@ -163,7 +192,7 @@ class App(BaseHTTPRequestHandler):
                 return self.json({"error": str(exc)}, 400)
             doc = self.graph_doc(project)
             return self.json({"doc": doc, "project": project,
-                              "projects": {i: title for i, (title, _) in PROJECTS.items()},
+                              "projects": self.project_titles(),
                               "agent_tools": STUDIO_TOOLS, "agent_defaults": agent_options({}),
                               "agent_available": self.server.workspace.agent_available,
                               "workspace": str(self.server.workspace.root),
@@ -224,6 +253,8 @@ class App(BaseHTTPRequestHandler):
                 result = self.server.workspace.catalog(data["agent"], data.get("connect", False))
             elif path == "/api/tool-node":
                 result = tool_nodes(data["graphs"], data["tool"])
+            elif path == "/api/projects":
+                return self.json(self.create_project(data.get("title")), 201)
             elif path == "/api/export-graph":
                 doc = data["doc"]
                 result = dict(doc, agent=validate_cli_graph(doc))
@@ -235,8 +266,7 @@ class App(BaseHTTPRequestHandler):
                 for graph in doc["graphs"].values():
                     conversation_view(graph)
                 if path.endswith("save"):
-                    with store.transaction() as db:
-                        db.execute("insert or replace into project values (?,?)", (self.project_id(), json.dumps(doc)))
+                    self.save_project(self.project_id(), doc)
                 result = {"ok": True}
             elif path == "/api/start":
                 result = self.start_run(data)

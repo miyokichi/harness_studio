@@ -46,6 +46,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from threading import Thread
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path.cwd()))
@@ -53,7 +54,7 @@ assert find_spec("little_agent") is None
 from harness_studio.app import main
 from harness_studio.domain import SAMPLE
 from harness_studio.examples import chain
-from harness_studio.store import KERNEL
+from harness_studio.store import KERNEL, Store
 
 serve_forever = ThreadingHTTPServer.serve_forever
 
@@ -86,6 +87,32 @@ def check_standalone(server):
         assert saved["graphs"]["chat"]["view"]["kind"] == "conversation"
         assert api("check?project=2", {"doc": saved}) == {"ok": True}
         assert api("export-graph", {"doc": saved})["agent"]["instructions"] == "Updated instructions"
+
+        for title in ("  ", 123):
+            try:
+                api("projects", {"title": title})
+            except HTTPError as error:
+                assert error.code == 400
+            else:
+                raise AssertionError("Accepted an invalid project name")
+        one = api("projects", {"title": "  First design  "})["project"]
+        two = api("projects", {"title": "Second design"})["project"]
+        assert one > 2 and two > one
+        first = api(f"init?project={one}")
+        assert first["projects"][str(one)] == "First design"
+        assert first["doc"]["graphs"] == {"main": chain("Text", "Text")}
+        first["doc"]["graphs"]["custom"] = chain("Text", "Text")
+        first["doc"].pop("title")
+        assert api(f"save?project={one}", {"doc": first["doc"]}) == {"ok": True}
+        server.store = Store(server.store.path, server.workspace.effect)
+        first = api(f"init?project={one}")
+        second = api(f"init?project={two}")
+        assert first["doc"]["title"] == "First design" and "custom" in first["doc"]["graphs"]
+        assert second["doc"]["title"] == "Second design" and "custom" not in second["doc"]["graphs"]
+        assert api("init?project=2")["doc"]["agent"]["instructions"] == "Updated instructions"
+        assert api("replay", {"id": run["id"]})["value"] == run["state"]["value"]
+        created_run = api(f"start?project={one}", {"doc": first["doc"], "input": "sample", "settings": {}})
+        assert created_run["project"] == one and created_run["state"]["value"] == "sample"
 
         review = chain("Text", "Text", ("Apply", "test_draft"), ("Perform", "Human"), ("Apply", "test_text"))
         review["view"] = {"kind": "conversation", "input": "Text", "output": "value"}

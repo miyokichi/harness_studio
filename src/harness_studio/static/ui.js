@@ -584,6 +584,17 @@ function creator(title, action){
     box.showModal();
   }};
 }
+function newProjectDialog(){
+  const {area,show}=creator("プロジェクトを作成","作成");
+  const name=el("input");
+  name.autofocus=true;
+  name.required=true;
+  field(area,"プロジェクト名",name);
+  show(async()=>{
+    const {project}=await api("projects",{title:name.value});
+    location.href="/?project="+encodeURIComponent(project);
+  });
+}
 function interpretationPicker(value, change){
   const picker=el("select"), choices=[];
   function group(label, source, targets){
@@ -1085,6 +1096,8 @@ async function init(){
   for(const [id,title] of Object.entries(meta.projects))projectPicker.add(new Option(title,id));
   projectPicker.value=meta.project;
   projectPicker.onchange=()=>{location.href="/?project="+encodeURIComponent(projectPicker.value);};
+  $("newProject").disabled=false;
+  $("newProject").onclick=newProjectDialog;
   $("exportGraph").onclick=exportGraph;
   $("model").value=doc.agent?"demo":"fixture-invalid";
   $("skill").value=meta.skill;
