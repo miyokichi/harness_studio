@@ -1,13 +1,22 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const el = (tag, text) => Object.assign(document.createElement(tag), {textContent: text ?? ""});
-let meta, doc, current = "harness", selected = "bind", armed = null, latest = null;
+let meta, doc, current, selected, conversation, toolLibrary, armed = null, exportRunId;
 let contextOrigin = null;
 const g = () => doc.graphs[current];
-const chatEditor = location.search === "?chat";
+const parameters = new URLSearchParams(location.search);
+const project = parameters.get("project") ?? (parameters.has("chat") || parameters.has("turn") ? "2" : "1");
+const inputDrafts = new Map();
 const friendly = {chat:"チャット", little_agent:"little-agent", AgentPrepare:"プロンプトを組み立てる",
   AgentStart:"モデル実行・原文表示の分岐", AgentModel:"モデルを1回呼ぶ", AgentReply:"回答・ツール要求の分岐",
   AgentTool:"ツールを1件実行", AfterTool:"ツール実行後の分岐", decline_tools:"ツール要求を断って終了",
+  AgentSkills:"入力に合う Skill を選ぶ", AgentRecall:"エージェントの記憶を読む", AgentRemember:"会話を記憶する",
+  AgentToolGate:"ツールの確認要否を調べる", AgentApproveTool:"ツール実行の許可を求める", AgentSkipTool:"ツールを実行せずに進む",
+  AgentValidate:"回答の出力形式を検証", AgentCommand:"会話コマンドを処理", AgentToolCatalog:"利用できるツールを取得",
+  AgentMcpResources:"MCP リソースを一覧", ToolGate:"確認要否で分岐", ToolApproval:"人の回答で分岐", CommandReply:"コマンドの結果で分岐",
+  agent_tool:"ツール実行と確認", call_tool:"ツールを指定して実行", tool_catalog:"利用できるツール", mcp_resources:"MCP リソース",
+  start_tool:"ツールの入力を組み立てる", tool_output:"ツールの結果を取り出す",
+  "@tool_request":"ツール名を付ける",
   ReadAttachment:"添付ファイルを読む", LittleAgent:"little-agent 呼び出し（旧形式）","@plan":"入力された手順を適用",apply_plan:"手順を値で受け取る",harness:"ハーネス", work:"レイアウト検証", fixed_policy:"規則で判断", ask_policy:"人に確認",
   model_policy:"モデルで判断", fallback_policy:"モデル → 人に確認", generate:"モデル呼出", with_memory:"記憶を参照して判断",
   layout:"高さと項目を検証", split:"ページ分割", fixed:"規則で修復を選択", parse:"モデル応答を検査",
@@ -16,25 +25,80 @@ const friendly = {chat:"チャット", little_agent:"little-agent", AgentPrepare
   Judge:"修復方法を要求", Human:"人間に質問", Model:"モデルに質問", Recall:"事例を検索",
   Retain:"結果を記憶", Lean:"Lean で検証", Review:"検証結果で分岐", Parsed:"応答形式で分岐", Action:"修復方法で分岐"};
 const nameOf = x => friendly[x] || x;
+const graphName = x => doc.graphs[x]?.tool || nameOf(x);
+const typeInfo = {
+  Text:["テキスト","文字列。メッセージやモデルの回答などに使います。"],
+  Draft:["ページ構成案","項目の見出し、高さ、ページへの割り当て、ページの高さ上限を持ちます。"],
+  Checked:["検証済みのページ構成","高さと項目の割り当てが検証を通ったページ構成です。"],
+  Decision:["修復の判断","ページを分割する Split、または修復を止める Stop を返します。"],
+  Turn:["会話の入力","メッセージを持ち、添付パスと会話履歴を含められます。"],
+  AttachedTurn:["添付読み込み後の会話入力","会話の入力に、添付から読み込んだテキストを加えた値です。"],
+  AgentState:["エージェントの実行状態","モデルに渡すメッセージと現在の実行ステップを持ちます。"],
+  ToolQueue:["実行待ちのツール要求","エージェントの実行状態と、残りのツール要求を持ちます。"],
+  ToolRequest:["ツールを指定した要求","ツールの name と arguments を渡します。"],
+  ToolArguments:["ツールの引数","ツールに渡す引数を JSON オブジェクトで指定します。"],
+  ToolGate:["ツールの確認要否"], ToolApproval:["ツール実行の許可"], CommandReply:["会話コマンドの結果"],
+  Review:["ページ構成の検証結果"], Parsed:["モデル応答の形式検査結果"],
+  Action:["修復方法"], Outcome:["レイアウト処理の結果"],
+  AgentStart:["エージェント開始時の分岐"], AgentReply:["モデル応答の分岐"],
+  AfterTool:["ツール実行後の分岐"]
+};
+const branchNames = {
+  Review:{ok:"検証を通過",invalid:"検証で不合格"},
+  Parsed:{valid:"形式が有効",invalid:"形式違反"},
+  Action:{split:"ページを分割",stop:"修復を停止"},
+  Outcome:{accepted:"レイアウトを受理",stopped:"処理を停止"},
+  AgentStart:{model:"モデルを呼ぶ",preview:"添付の原文を返す"},
+  AgentReply:{tools:"ツール要求あり",answer:"最終回答"},
+  ToolGate:{ready:"確認なしで実行",confirm:"人に確認"}, ToolApproval:{allow:"実行を許可",deny:"実行を拒否"},
+  CommandReply:{turn:"会話へ送る",result:"コマンドの回答"},
+  AfterTool:{model:"モデルに戻る",more:"残りのツールを実行",limit:"呼び出し上限"}
+};
+const typeName = type => Object.hasOwn(typeInfo,type) ? `${typeInfo[type][0]} (${type})` : type;
+function portName(input, key){
+  const label=key==="next" ? "次へ" : branchNames[input]?.[key];
+  return label ? `${label} (${key})` : key;
+}
+function typeDescription(type){
+  if(Object.hasOwn(meta.sums,type)){
+    return Object.entries(meta.sums[type]).map(([key,value])=>`${portName(type,key)} → ${typeName(value)}`).join(" ／ ");
+  }
+  return typeInfo[type]?.[1] ?? (type.includes("*") ? "2つの値を順番に並べた組です。" : "");
+}
 const say = (msg, error=false) => { $("status").textContent=msg; $("status").className=error?"err":""; };
 async function api(path, data) {
-  const res=await fetch("/api/"+path+(chatEditor && ["init","save","check"].includes(path)?"?chat":""), data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+  const query = ["init", "save", "check", "start"].includes(path) ? "?project="+encodeURIComponent(project) : "";
+  const res=await fetch("/api/"+path+query, data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
   const result=await res.json(); if(!res.ok) throw Error(result.error); return result;
 }
 function btn(text, fn, cls="") {
   const b=el("button", text); b.type="button"; b.className=cls;
   b.onclick=async e=>{try {await fn(e);}catch(err){say(err.message,true);}}; return b;
 }
-function select(items, value, change) {
+function select(items, value, change, label=nameOf) {
   const s=el("select");
-  for(const x of items){const o=el("option", nameOf(x));o.value=x;s.append(o);}
+  for(const x of items)s.add(new Option(label(x),x));
   s.value=value;s.onchange=()=>change(s.value); return s;
 }
 function field(parent, title, control){const l=el("label",title);control.setAttribute("aria-label", title);l.append(control);parent.append(l);}
+function typeField(parent, title, types, value, change){
+  const details=el("small",typeDescription(value));
+  details.className="type-description";
+  details.id="type-"+crypto.randomUUID();
+  const picker=select(types,value,type=>{
+    details.textContent=typeDescription(type);
+    change(type);
+  },typeName);
+  picker.setAttribute("aria-describedby",details.id);
+  field(parent,title,picker);
+  parent.append(details);
+  return picker;
+}
 function showProperties(section, focus=false){
   const popup = $("properties");
   popup.hidden = false;
   $("toggleProperties").setAttribute("aria-expanded", "true");
+  if(!section && popup.querySelector('[aria-pressed="true"]').hidden) section="executionSettings";
   if(section){
     for(const button of popup.querySelectorAll("[data-properties]")){
       const active = button.dataset.properties === section;
@@ -42,6 +106,7 @@ function showProperties(section, focus=false){
       $(button.dataset.properties).hidden = !active;
     }
     $("propertiesBody").scrollTop = 0;
+    if(section==="agentSettings")agentSettings();
   }
   if(focus)popup.querySelector('[aria-pressed="true"]').focus({preventScroll:true});
 }
@@ -51,26 +116,86 @@ function hideProperties(){
   $("toggleProperties").setAttribute("aria-expanded", "false");
   if(restoreFocus)$("toggleProperties").focus();
 }
-function agentSettings(panel){
-  const options=doc.agent;
-  panel.append(el("h2","little-agent の共通設定"));
+function agentSettings(){
+  const panel=$("agentSettings");
+  const options=doc.agent ??= structuredClone(meta.agent_defaults);
+  panel.replaceChildren();
+  const catalogArea=el("div"), feedback=el("p");
+  feedback.setAttribute("role","status");
+  panel.append(catalogArea);
+  function flag(parent,title,value,change){
+    const control=el("input");control.type="checkbox";control.checked=value;
+    control.onchange=()=>change(control.checked);
+    field(parent,title,control);
+  }
+  function namesEditor(parent, title, key, names, inherited){
+    const box=el("details");box.open=true;box.append(el("summary",title));
+    const values=el("div");
+    if(inherited)flag(box,inherited,options[key]===null,enabled=>{
+      options[key]=enabled?null:[];
+      renderNames();
+    });
+    box.append(values);parent.append(box);
+    function renderNames(){
+      values.replaceChildren();
+      if(options[key]===null)return;
+      const list=el("textarea");list.rows=3;
+      list.value=options[key].join("\n");
+      list.oninput=()=>{options[key]=[...new Set(list.value.split(/\s+/).filter(Boolean))];};
+      field(values,"名前（1行に1件）",list);
+      if(names.length)values.append(el("small","候補 · "+names.join("、")));
+    }
+    renderNames();
+  }
+  function renderCatalog(data){
+    catalogArea.replaceChildren();
+    const profiles=["",...new Set([...(data.profiles??["default"]),options.profile].filter(Boolean))];
+    field(catalogArea,"プロファイル",select(profiles,options.profile,value=>{
+      if(value && !options.profile)options.profile_tools=true;
+      options.profile=value;
+      refreshCatalog();
+    },value=>value || "基本ツールのみ"));
+    flag(catalogArea,"プロファイルに登録された全ツールを許可",options.profile_tools,enabled=>{
+      options.profile_tools=enabled;
+      renderCatalog(data);
+    });
+    if(!options.profile_tools)namesEditor(catalogArea,"許可するツール","tools",data.tools??meta.agent_tools);
+    else if(data.tools?.length)catalogArea.append(el("small","ツール · "+data.tools.join("、")));
+    namesEditor(catalogArea,"Skill","skills",data.skills??[],"プロファイルの Skill を使う");
+    namesEditor(catalogArea,"MCP サーバー","mcp_servers",(data.servers??[]).map(server=>server.name),"プロファイルの接続先を使う");
+    catalogArea.append(btn("接続してツール一覧を取得",()=>refreshCatalog(true)));
+    if(data.status)catalogArea.append(el("small","MCP · "+data.status));
+    for(const warning of data.warnings??[])catalogArea.append(el("p",warning));
+    catalogArea.append(feedback);
+  }
+  async function refreshCatalog(connect=false){
+    if(!meta.agent_available)return;
+    feedback.textContent=connect?"接続中…":"";
+    try{renderCatalog(await api("agent-catalog",{agent:options,connect}));}
+    catch(error){feedback.textContent=error.message;}
+  }
+  renderCatalog({});
+  refreshCatalog();
   const prompt=el("textarea");prompt.rows=4;prompt.value=options.instructions;
   prompt.oninput=()=>{options.instructions=prompt.value;};
   field(panel,"モデルへの追加指示",prompt);
   const limit=el("input");limit.type="number";limit.min="1";limit.max="32";limit.value=options.max_steps;
   limit.oninput=()=>{options.max_steps=limit.valueAsNumber;};
   field(panel,"1ターンのモデル呼び出し上限",limit);
-  for(const tool of meta.agent_tools){
-    const enabled=el("input");enabled.type="checkbox";enabled.checked=options.tools.includes(tool);
-    enabled.onchange=()=>{options.tools=enabled.checked?[...options.tools,tool]:options.tools.filter(t=>t!==tool);};
-    field(panel,tool+" を許可",enabled);
-  }
-  const cliTools=el("textarea");
-  cliTools.rows=3;
-  cliTools.placeholder="ツール名を1行ずつ入力";
-  cliTools.value=(options.cli_tools ?? []).join("\n");
-  cliTools.oninput=()=>{options.cli_tools=cliTools.value.split(/\r?\n/).map(name=>name.trim()).filter(Boolean);};
-  field(panel,"CLI で許可する追加ツール",cliTools);
+  flag(panel,"永続メモリを使う",options.memory,enabled=>{options.memory=enabled;});
+  flag(panel,"会話コマンドを使う",options.commands,enabled=>{options.commands=enabled;});
+  const schema=el("textarea");schema.id="agentOutputSchema";schema.rows=4;
+  schema.value=options.output_schema===null?"":JSON.stringify(options.output_schema,null,2);
+  schema.oninput=()=>{
+    try{
+      const value=schema.value.trim()?JSON.parse(schema.value):null;
+      if(value!==null && (typeof value!=="object" || Array.isArray(value)))throw Error();
+      options.output_schema=value;
+      schema.setCustomValidity("");
+    }catch{schema.setCustomValidity("出力スキーマを JSON オブジェクトで入力してください");}
+  };
+  field(panel,"回答の JSON Schema",schema);
+  if(options.cli_tools.length)namesEditor(panel,"CLI で許可する追加ツール","cli_tools",[]);
 }
 function definitionFromInstruction(node, graph) {
   const ref = node.ref;
@@ -88,7 +213,11 @@ function definitionFromInstruction(node, graph) {
       break;
     case "Apply":
       if(ref==="@plan")interpretation={source:"plan", input:node.arg, output:node.result, needs:node.needs ?? []};
-      else interpretation={source:Object.hasOwn(meta.ops,ref)?"function":"graph", target:ref};
+      else if(ref==="@tool_request")interpretation={source:"tool_request", target:node.tool};
+      else{
+        interpretation={source:Object.hasOwn(meta.ops,ref)?"function":"graph", target:ref};
+        if(interpretation.source==="graph")name=graphName(ref);
+      }
       break;
     default: throw Error("読み込めないノードがあります。"+node.op);
   }
@@ -117,6 +246,10 @@ function resolveDefinition(definition) {
       instruction={op:"Apply",ref:"@plan",arg:i.input,result:i.output,needs:i.needs};
       input=`Plan<${i.input},${i.output}>*${i.input}`;output=i.output;
       break;
+    case "tool_request":
+      instruction={op:"Apply",ref:"@tool_request",tool:i.target};
+      input="ToolArguments";output="ToolRequest";
+      break;
   }
   if(definition.output==="withInput"){
     instruction.keep=true;
@@ -129,10 +262,10 @@ function addDefinition(definition){
   doc.node_definitions[id]=definition;
   return id;
 }
-function loadDefinitions(){
+function loadDefinitions(graphs=Object.values(doc.graphs)){
   doc.node_definitions ??= {};
   const existing=new Map(Object.entries(doc.node_definitions).map(([id,d])=>[JSON.stringify(d),id]));
-  for(const graph of Object.values(doc.graphs)){
+  for(const graph of graphs){
     for(const [id,node] of Object.entries(graph.nodes)){
       const saved=doc.node_definitions[node.definition];
       const imported=definitionFromInstruction(node,graph);
@@ -150,6 +283,8 @@ function loadDefinitions(){
   }
 }
 function runtimeDocument(forSave=false){
+  const schema=$("agentOutputSchema");
+  if(schema && !schema.validity.valid)throw Error(schema.validationMessage);
   const {node_definitions,...program}=doc;
   const graphs=Object.create(null);
   for(const [name,graph] of Object.entries(doc.graphs)){
@@ -170,7 +305,7 @@ function sig(node) {
   const {input,outputs}=resolveDefinition(doc.node_definitions[node.definition]);
   return [input,outputs];
 }
-function changeGraph(k,id){current=k;selected=id??doc.graphs[k].entry;armed=null;draw();$("view").scrollTo(0,0);}
+function changeGraph(k,id){current=k;selected=id??doc.graphs[k].entry;armed=null;draw();updateExecutionGraph();$("view").scrollTo(0,0);}
 function selectNode(card){
   if(selected===card.dataset.node)return;
   selected=card.dataset.node;
@@ -244,10 +379,10 @@ function openContextMenu(target, x, y){
 function draw() {
   hideContextMenu();
   const graph=g(), nodes=graph.nodes;
-  $("graphs").replaceChildren(...Object.keys(doc.graphs).map(k=>btn(nameOf(k),()=>changeGraph(k),k===current?"active":"")));
+  $("graphs").replaceChildren(...Object.keys(doc.graphs).map(k=>btn(graphName(k),()=>changeGraph(k),k===current?"active":"")));
   $("nodeDefinitions").replaceChildren(...definitionIds().map(id=>btn(doc.node_definitions[id].name,()=>definitionDialog(id))));
-  $("title").textContent=nameOf(current);$("sig").textContent=graph.in+" → "+graph.out;
-  const main=select(Object.keys(doc.graphs),doc.main,x=>{doc.main=x;say("開始グラフを変更");});
+  $("title").textContent=graphName(current);$("sig").textContent=graph.in+" → "+graph.out;
+  const main=select(Object.keys(doc.graphs),doc.main,x=>{doc.main=x;changeGraph(x);say("開始グラフを変更");},graphName);
   main.id="mainGraph";$("mainGraph").replaceWith(main);
   const area=$("nodes");area.replaceChildren();
   let maxX=500,maxY=300;
@@ -288,11 +423,17 @@ function draw() {
       const [source,key]=armed, expected=sig(nodes[source])[1][key];
       if(expected!==input){say(expected+" → "+input+" は接続できません",true);return;}
       nodes[source].edges[key]=id;armed=null;draw();say("接続しました");
-    },"port in");pin.dataset.input=id;ports.append(pin);
+    },"port in");
+    pin.dataset.input=id;
+    pin.title="入力 · "+typeName(input);
+    pin.setAttribute("aria-label",pin.title);
+    ports.append(pin);
     const outs=el("div");outs.className="outs";
     for(const [key,type] of Object.entries(outputs)){
       const port=btn(key==="next"?type:key,()=>{armed=armed?.[0]===id&&armed[1]===key?null:[id,key];draw();},"port out");
-      port.dataset.output=id;port.dataset.key=key;port.title=type;
+      port.dataset.output=id;port.dataset.key=key;
+      port.title=`出力 · ${portName(input,key)} · ${typeName(type)}`;
+      port.setAttribute("aria-label",port.title);
       if(armed?.[0]===id&&armed[1]===key)port.classList.add("armed");
       outs.append(port);
     }
@@ -325,10 +466,15 @@ function compatibleDefinitions(){
     return i.source!=="exit" || i.input===g().out;
   });
 }
+function outputTypes(outputs){
+  return Object.entries(outputs).map(([port,type])=>port==="next" ? type : `${port} ${type}`).join(" / ");
+}
 function definitionPicker(ids, id, change){
-  const picker=select(ids,id,change);
-  for(const option of picker.options)option.textContent=doc.node_definitions[option.value].name;
-  return picker;
+  return select(ids,id,change,key=>{
+    const definition=doc.node_definitions[key];
+    const {input,outputs}=resolveDefinition(definition);
+    return `${definition.name} · ${input} → ${outputTypes(outputs) || "グラフの結果"}`;
+  });
 }
 function retainCompatibleWires(graph){
   for(const node of Object.values(graph.nodes)){
@@ -355,18 +501,19 @@ function inspect(){
     draw();
   }));
   panel.append(btn("定義を編集",()=>definitionDialog(n.definition)));
-  panel.append(el("p","入力 "+input));
-  if(i.source==="exit")panel.append(el("p","出力 "+input+"（グラフの結果）"));
-  if(chatEditor && i.source==="request" && i.target==="AgentPrepare")agentSettings(panel);
+  panel.append(el("p","入力型 · "+typeName(input)));
+  if(i.source==="exit")panel.append(el("p","グラフが返す型 · "+typeName(input)));
+  if(i.source==="request" && i.target==="AgentPrepare")panel.append(btn("エージェント設定を開く",()=>showProperties("agentSettings",true)));
   if(i.source==="graph")panel.append(btn("サブグラフを開く",()=>openSubgraph(i.target)));
   if(i.handler)panel.append(btn("ハンドラを開く",()=>openSubgraph(i.handler)));
   for(const [port,type] of Object.entries(outputs)){
     const ids=Object.keys(g().nodes).filter(k=>sig(g().nodes[k])[0]===type);
-    field(panel,"出力 "+(port==="next"?type:port+" · "+type),
+    field(panel,`接続先 · ${portName(input,port)} · ${typeName(type)}`,
       select(["",...ids],n.edges[port]||"",target=>{
         if(target)n.edges[port]=target;else delete n.edges[port];
         draw();
-      }));
+      },target=>target ? `${doc.node_definitions[g().nodes[target].definition].name} · ${type} 入力 · ${target}` : "未接続"));
+    if(!ids.length)panel.append(el("small","この型を受け取るノードがありません。"));
   }
   const actions=el("div");actions.className="actions";
   actions.append(btn("開始点にする",setStartNode),btn("削除",removeNode));panel.append(actions);
@@ -376,11 +523,16 @@ function creator(title, action){
   area.replaceChildren();
   $("dialogTitle").textContent=title;
   $("creatorError").textContent="";
-  $("create").textContent=action;
+  const submit=$("create");
+  submit.textContent=action;
+  submit.disabled=false;
   return {area, show(make){
-    $("create").onclick=event=>{
+    submit.onclick=async function onCreate(event){
       event.preventDefault();
-      try{make();box.close();}catch(error){$("creatorError").textContent=error.message;}
+      submit.disabled=true;
+      try{await make();if(submit.onclick===onCreate)box.close();}
+      catch(error){if(submit.onclick===onCreate)$("creatorError").textContent=error.message;}
+      finally{if(submit.onclick===onCreate)submit.disabled=false;}
     };
     box.showModal();
   }};
@@ -398,12 +550,14 @@ function interpretationPicker(value, change){
     }
     picker.append(set);
   }
-  const choicesFor=keys=>keys.map(key=>[key,nameOf(key)]);
-  group("登録関数","function",choicesFor(Object.keys(meta.ops)));
-  group("要求","request",choicesFor(Object.keys(meta.effects)));
-  group("サブグラフ","graph",choicesFor(Object.keys(doc.graphs)));
-  group("タグ付きの値","tags",choicesFor(Object.keys(meta.sums)));
+  const signatures=(entries,label=nameOf)=>entries.map(([key,[input,output]])=>[key,`${label(key)} · ${input} → ${output}`]);
+  group("登録関数","function",signatures(Object.entries(meta.ops)));
+  group("要求","request",signatures(Object.entries(meta.effects)));
+  group("サブグラフ","graph",signatures(Object.entries(doc.graphs).map(([key,graph])=>[key,[graph.in,graph.out]]),graphName));
+  group("タグ付きの値","tags",Object.entries(meta.sums).map(([key,branches])=>
+    [key,`${nameOf(key)} · ${key} → ${outputTypes(branches)}`]));
   group("手順","plan",[[undefined,"入力された手順を実行"]]);
+  if(value.source==="tool_request")group("ツール","tool_request",[[value.target,`ツール名を付ける · ${value.target}`]]);
   group("グラフの出力","exit",[[undefined,"グラフの結果として返す"]]);
   picker.onchange=()=>change(choices[Number(picker.value)]);
   return picker;
@@ -418,26 +572,26 @@ function definitionDialog(id){
   field(area,"定義名",name);
   const input=el("fieldset"), behavior=el("fieldset"), output=el("fieldset");
   area.append(input,behavior,output);
-  function refresh(){
+  function refresh(focusLabel){
     const i=draft.interpretation;
     input.replaceChildren(el("legend","入力"));
     behavior.replaceChildren(el("legend","解釈"));
     output.replaceChildren(el("legend","出力"));
     const signature=resolveDefinition(draft);
     if(i.source==="plan"){
-      field(input,"手順が受け取る型",select(meta.types,i.input,type=>{i.input=type;refresh();}));
-      field(output,"手順が返す型",select(meta.types,i.output,type=>{i.output=type;refresh();}));
+      typeField(input,"手順が受け取る型",meta.types,i.input,type=>{i.input=type;refresh("手順が受け取る型");});
+      typeField(output,"手順が返す型",meta.types,i.output,type=>{i.output=type;refresh("手順が返す型");});
     }else if(i.source==="exit"){
       const types=[...new Set([...meta.types,...Object.values(doc.graphs).map(graph=>graph.out)])];
-      field(input,"入力型",select(types,i.input,type=>{i.input=type;refresh();}));
+      typeField(input,"入力型",types,i.input,type=>{i.input=type;refresh("入力型");});
     }
-    input.append(el("p",signature.input));
+    if(i.source!=="exit")input.append(el("p",typeName(signature.input)));
     field(behavior,"処理",interpretationPicker(i,value=>{
       draft.interpretation=value;
       draft.output="value";
       if(value.source==="plan")Object.assign(value,{input:meta.types[0],output:meta.types[0],needs:[]});
       if(value.source==="exit")value.input=g().out;
-      refresh();
+      refresh("処理");
     }));
     if(i.source==="graph"){
       field(behavior,"処理を委ねる要求",select(["",...Object.keys(meta.effects)],i.effect||"",effect=>{
@@ -461,15 +615,18 @@ function definitionDialog(id){
       field(behavior,"呼び出し元が処理する要求",needs);
     }
     if(i.source==="tags"){
-      for(const [tag,type] of Object.entries(signature.outputs))output.append(el("p",tag+" · "+type));
+      for(const [tag,type] of Object.entries(signature.outputs)){
+        output.append(el("p",`${portName(signature.input,tag)} · ${typeName(type)}`));
+      }
     }else if(i.source==="exit"){
-      output.append(el("p",signature.input+"（グラフの結果）"));
+      output.append(el("p",`グラフの結果 · ${typeName(signature.input)}`));
     }else{
-      output.append(el("p",signature.outputs.next));
+      output.append(el("p",`${portName(signature.input,"next")} · ${typeName(signature.outputs.next)}`));
       const keep=el("input");keep.type="checkbox";keep.checked=draft.output==="withInput";
       keep.onchange=()=>{draft.output=keep.checked?"withInput":"value";refresh();};
       field(output,"出力に入力値を添える",keep);
     }
+    if(focusLabel)area.querySelector(`select[aria-label="${focusLabel}"]`)?.focus();
   }
   refresh();
   if(original)area.append(el("p","更新は、この定義を使うすべてのノードに反映されます。"));
@@ -495,8 +652,8 @@ function dialog(isGraph){
   const {area,show}=creator(isGraph?"グラフを追加":"ノードを追加","追加");
   if(isGraph){
     const id=el("input");id.placeholder="例 review_policy";field(area,"グラフID",id);
-    const a=select(meta.types,"Draft",()=>{}),b=select(meta.types,"Decision",()=>{});
-    field(area,"入力型",a);field(area,"出力型",b);
+    const a=typeField(area,"入力型",meta.types,"Draft",()=>{});
+    const b=typeField(area,"出力型",meta.types,"Decision",()=>{});
     show(()=>{
       const key=id.value.trim();
       if(!/^[A-Za-z][A-Za-z0-9_]*$/.test(key)||key in doc.graphs||key in meta.ops)throw Error("未使用の英数字IDを指定してください");
@@ -511,15 +668,208 @@ function dialog(isGraph){
     const ids=compatibleDefinitions(), picker=definitionPicker(ids,ids[0],()=>{});
     if(!ids.length)throw Error("配置できるノード定義を作成してください");
     field(area,"ノード定義",picker);
-    show(()=>{
-      const key="n"+crypto.randomUUID().slice(0,7);
-      g().nodes[key]={definition:picker.value,edges:{},xy:[$("view").scrollLeft+45,$("view").scrollTop+110]};
-      selected=key;draw();
-      showProperties("inspector");
-    });
+    show(()=>placeNode(picker.value));
   }
 }
-async function refreshHistory(){const rows=await api("runs");$("history").replaceChildren(...rows.map(r=>btn(r.id.slice(0,7)+" · "+r.status,async()=>result(await api("run/"+r.id)))));}
+
+function placeNode(definition){
+  const key="n"+crypto.randomUUID().slice(0,7);
+  g().nodes[key]={definition,edges:{},xy:[$("view").scrollLeft+45,$("view").scrollTop+110]};
+  selected=key;draw();
+  showProperties("inspector");
+}
+
+function argumentSample(schema){
+  const defaultValues={string:"",boolean:false,number:0,integer:0,array:[],object:{}};
+  return Object.fromEntries((schema.required??[]).map(name=>{
+    const field=schema.properties?.[name]??{};
+    return [name,field.default??field.enum?.[0]??field.minimum??defaultValues[field.type]??null];
+  }));
+}
+
+async function toolDialog(){
+  toolLibrary ??= await api("tool-library");
+  const tools=new Map(), picker=el("select"), summary=el("div");
+  const {area,show}=creator("little-agent のツールを追加","配置");
+  for(const {group,tools:items} of toolLibrary){
+    const choices=el("optgroup");choices.label=group;
+    for(const spec of items){
+      if(tools.has(spec.name))continue;
+      tools.set(spec.name,spec);
+      choices.append(new Option(spec.name,spec.name));
+    }
+    picker.append(choices);
+  }
+  picker.value="list_dir";
+  field(area,"ツール",picker);
+  area.append(summary);
+  function preview(){
+    const spec=tools.get(picker.value), schema=spec.parameters;
+    summary.replaceChildren(el("p",spec.description));
+    if(spec.confirmation)summary.append(el("p","確認が必要なツールです。"));
+    if(!doc.agent?.profile && !meta.agent_tools.includes(spec.name)){
+      summary.append(el("p","利用するプロファイルは「設定・結果 → エージェント」で選べます。"));
+    }
+    const details=el("details");details.open=true;
+    details.append(el("summary","引数"));
+    const fields=Object.entries(schema.properties??{});
+    if(!fields.length)details.append(el("p","引数なし"));
+    for(const [name,property] of fields){
+      const required=schema.required?.includes(name)?"必須":"任意";
+      details.append(el("p",`${name} · ${property.type??"JSON"} · ${required}${property.description?"\n"+property.description:""}`));
+    }
+    details.className="tool-arguments";
+    summary.append(details);
+  }
+  picker.onchange=preview;
+  preview();
+  show(async()=>{
+    const allGraphs=Object.fromEntries(Object.entries(doc.graphs).map(([id,graph])=>
+      [id,{in:graph.in,out:graph.out,tool:graph.tool,tool_bridge:graph.tool_bridge}]));
+    const spec=tools.get(picker.value);
+    const result=await api("tool-node",{tool:spec.name,graphs:allGraphs});
+    if(!$("creator").open || !area.contains(picker))return;
+    Object.assign(doc.graphs,result.graphs);
+    doc.graphs[result.main].tool_sample ??= argumentSample(spec.parameters);
+    loadDefinitions(Object.values(result.graphs));
+    const definition=definitionIds().find(id=>{
+      const {interpretation,output}=doc.node_definitions[id];
+      return interpretation.source==="graph" && interpretation.target===result.main && !interpretation.effect && output==="value";
+    }) ?? addDefinition(definitionFromInstruction({op:"Apply",ref:result.main},g()));
+    placeNode(definition);
+  });
+}
+function viewOf(graph){return graph?.view?.kind==="conversation" ? graph.view : null;}
+function updateExecutionGraph(){
+  const graph=g(), view=viewOf(graph), panel=$("viewSettings");
+  const input=meta.conversation_inputs[graph.in], outputs=meta.conversation_outputs[graph.out];
+  panel.replaceChildren();
+  const mode=el("select");
+  mode.add(new Option("フォーム", "form"));
+  const option=new Option("会話", "conversation");
+  option.disabled=!input || !outputs;
+  mode.add(option);
+  mode.value=view?"conversation":"form";
+  mode.onchange=()=>{
+    graph.view=mode.value==="form"?{kind:"form"}:{kind:"conversation",input:graph.in,output:Object.keys(outputs)[0],
+      attachment:!!input.attachment,history:!!input.history};
+    updateExecutionGraph();
+    panel.querySelector("select").focus();
+  };
+  field(panel,"実行画面",mode);
+  if(view){
+    const bindings=el("div");
+    bindings.className="view-bindings";
+    bindings.append(el("small","メッセージ → "+input.message+" · "+graph.in));
+    const output=el("select");
+    for(const [value,label] of Object.entries(outputs)) output.add(new Option(label,value));
+    output.value=view.output;
+    output.onchange=()=>{view.output=output.value;};
+    field(bindings,"返答に表示する出力",output);
+    for(const [key, label] of [["attachment","添付パスを渡す"],["history","会話履歴を渡す"]]){
+      if(!input[key])continue;
+      const enabled=el("input");enabled.type="checkbox";enabled.checked=!!view[key];
+      enabled.onchange=()=>{view[key]=enabled.checked;conversation.select(current,view);};
+      field(bindings,label,enabled);
+    }
+    panel.append(bindings);
+  }
+  $("inputLabel").hidden=!!view;
+  const sample=graph.tool_sample??(Object.hasOwn(meta.samples,graph.in)?meta.samples[graph.in]:null);
+  $("input").value=inputDrafts.get(current)??JSON.stringify(sample,null,2);
+  const plan=doc.graphs.apply_plan;
+  $("asPlan").hidden=!!view || current==="apply_plan" || plan?.in!==`Plan<${graph.in},${graph.out}>*${graph.in}`;
+  const initial=doc.graphs[doc.main];
+  $("exportGraph").hidden=initial.in!=="Turn" || initial.out!=="Text";
+  renderPublication();
+  conversation.select(current,view);
+}
+
+function renderPublication(){
+  const host=$("publishGraph");
+  host.replaceChildren();
+  const graph=g();
+  if(!meta.agent_available || graph.in!=="Turn" || graph.out!=="Text")return;
+  const panel=el("details");
+  panel.append(el("summary","グラフをローカル公開"));
+  for(const [protocol,label] of [["a2a","A2A"],["mcp","MCP"]]){
+    const url=meta.published[protocol];
+    const row=el("div");row.className="actions";
+    row.append(btn(`${label} で公開`,async()=>{
+      const body={doc:{...runtimeDocument(),main:current},protocol,model:$("model").value==="local"?"local":"demo"};
+      meta.published=(await api("publish",body)).published;
+      renderPublication();
+      $("publishGraph").firstElementChild.open=true;
+      say(`${label} で公開しました`);
+    }));
+    if(url){
+      row.append(btn(`${label} の公開を停止`,async()=>{
+        meta.published=(await api("publish",{protocol})).published;
+        renderPublication();
+        $("publishGraph").firstElementChild.open=true;
+      }),el("small",url));
+    }
+    panel.append(row);
+  }
+  host.append(panel);
+}
+
+async function startRun(graph, payload){
+  const model=$("model").value;
+  return api("start",{...payload,background:true,doc:{...runtimeDocument(),main:graph},settings:{
+    model:model==="demo"?"fixture-invalid":model,chat_model:model==="local"?"local":"demo",skill:$("skill").value}});
+}
+
+function executing(run){
+  const state=run.state;
+  return state.status==="dispatching" || (state.status==="waiting" && !meta.human_effects.includes(state.pending.op));
+}
+
+async function followRun(run, update){
+  update(run);
+  while(executing(run)){
+    await new Promise(resolve=>setTimeout(resolve,250));
+    const next=await api("run/"+run.id);
+    if(next.state.status!==run.state.status || next.state.pending?.step!==run.state.pending?.step)update(next);
+    run=next;
+  }
+  return run;
+}
+
+function restoreConversation(run){
+  const name=run.doc.main;
+  if(run.project!==meta.project){
+    location.href="/?project="+encodeURIComponent(run.project)+"&run="+encodeURIComponent(run.id);
+    return;
+  }
+  if(Object.hasOwn(doc.graphs,name))changeGraph(name);
+  const view=run.settings.workspace===meta.workspace && Object.hasOwn(doc.graphs,name) ? viewOf(doc.graphs[name]) : null;
+  if(view){
+    const settings=run.settings;
+    const mode=settings.chat_model==="local" || settings.model==="local" ? "local" : settings.model;
+    $("model").value=(!mode || mode==="fixture-invalid") && doc.agent ? "demo" : mode??"fixture-invalid";
+  }
+  conversation.select(name,view,run);
+  conversation.open();
+  if(executing(run)){
+    const state=conversation.state;
+    followRun(run,next=>conversation.updateRun(state,next)).catch(error=>say(error.message,true));
+  }
+  const url=new URL(location.href);
+  url.searchParams.delete("turn");
+  url.searchParams.set("project",meta.project);
+  url.searchParams.set("run",run.id);
+  history.replaceState(null,"",url);
+}
+
+async function refreshHistory(){
+  const rows=await api("runs");
+  $("history").replaceChildren(...rows.map(row=>btn(row.id.slice(0,7)+" · "+row.status,async()=>{
+    const run=await api("run/"+row.id);
+    if(run.conversation)restoreConversation(run);
+    else result(run);
+  })));
+}
 async function exportGraph(){
   try{
     const graph=await api("export-graph",{doc:runtimeDocument()});
@@ -531,17 +881,64 @@ async function exportGraph(){
     say("little-agent.graph.json を書き出しました");
   }catch(error){say(error.message,true);}
 }
-function result(r){
-  latest=r;const area=$("result"),s=r.state;area.replaceChildren(el("small",r.id.slice(0,8)+" · "+r.revision.slice(0,8)));
-  if(s.status==="waiting"&&s.pending.op==="Human"){
-    area.append(el("h3","回答待ち"),el("pre",JSON.stringify(s.pending.input,null,1)));
-    for(const a of meta.choices)area.append(btn(a,async()=>{result(await api("resume",{id:r.id,step:s.pending.step,answer:a}));await refreshHistory();}));
-  }else if(s.status==="done"){
-    area.append(el("strong","完了"));
-    if(r.settings.chat_turn){
-      const link=el("a","この会話を続ける");link.href="/?turn="+encodeURIComponent(r.id);
-      area.append(el("p"),link);
+function runControls(run, update){
+  const state=run.state, panel=el("div");
+  panel.className="run-controls";
+  async function reply(path, data){
+    const buttons=Array.from(panel.querySelectorAll("button"));
+    for(const button of buttons)button.disabled=true;
+    try{
+      const next=await api(path,{id:run.id,step:state.pending?.step,background:true,...data});
+      await followRun(next,update);
+      await refreshHistory();
+    }finally{
+      for(const button of buttons)button.disabled=false;
     }
+  }
+  if(state.status==="waiting" && state.pending.op==="AgentApproveTool"){
+    const call=state.pending.input.calls[0];
+    panel.append(el("strong","ツールの実行を確認 · "+call.name),el("pre",JSON.stringify(call.arguments,null,2)));
+    const actions=el("div");actions.className="run-actions";
+    actions.append(btn("許可して実行",()=>reply("resume",{answer:"allow"})),btn("拒否",()=>reply("resume",{answer:"deny"})),
+      btn("停止",()=>reply("cancel")));
+    panel.append(actions);
+  }else if(state.status==="waiting" && state.pending.op==="Human"){
+    panel.append(el("strong","回答待ち"),el("pre",JSON.stringify(state.pending.input,null,1)));
+    const actions=el("div");actions.className="run-actions";
+    for(const answer of meta.choices)actions.append(btn(answer,()=>reply("resume",{answer})));
+    panel.append(actions);
+  }else if(state.status==="done"){
+    if(run.settings.workspace===meta.workspace && typeof (run.conversation?.reply??state.value)==="string"){
+      panel.append(btn(run.conversation?"回答を保存":"テキストを保存",()=>{
+        exportRunId=run.id;
+        $("exportError").textContent="";
+        $("exportDialog").showModal();
+      }));
+    }
+    panel.append(btn("記録を再生",async()=>{
+      const output=await api("replay",{id:run.id});
+      say(output.steps+" ステップの再生が一致");
+    }));
+  }else if(executing(run)){
+    panel.append(el("p","実行中…"),btn("停止",()=>reply("cancel")));
+    if(state.status==="dispatching" && Date.now()/1000-run.claimed_at>180){
+      panel.append(btn("同じ要求IDで再送",()=>reply("retry")));
+    }
+  }else{
+    panel.append(el("p",state.error || (state.status==="cancelled"?"停止しました":"実行状態 · "+state.status)));
+    if(state.status==="error" && state.pending && !meta.human_effects.includes(state.pending.op)){
+      panel.append(btn("同じ要求IDで再送",()=>reply("retry")));
+    }
+  }
+  return panel;
+}
+
+function result(r){
+  const area=$("result"),s=r.state;
+  area.replaceChildren(el("small",r.id.slice(0,8)+" · "+r.revision.slice(0,8)));
+  if(r.conversation)area.append(btn("会話を開く",()=>restoreConversation(r)));
+  if(s.status==="done"){
+    area.append(el("strong","完了"));
     if(s.value?.tag==="accepted"){const d=s.value.value;d.pages.forEach((p,i)=>{const card=el("div");card.className="resultPage";
       card.append(el("small","PAGE "+(i+1)),el("div",p.map(j=>d.titles[j]).join(" ／ ")));area.append(card);});
       area.append(btn("PPTXを保存",async()=>{
@@ -551,41 +948,59 @@ function result(r){
         setTimeout(()=>URL.revokeObjectURL(url),1000);
       }));}
     else area.append(el("pre",JSON.stringify(s.value,null,2)));
-    area.append(btn("記録を再生",async()=>{const a=await api("replay",{id:r.id});say(a.steps+" ステップの再生が一致");}));
-  }else {
-    area.append(el("p",s.error||s.status));
-    if(s.pending && s.pending.op !== "Human")area.append(btn("同じ要求IDで再送",async()=>{
-      result(await api("retry",{id:r.id,step:s.pending.step}));await refreshHistory();}));
   }
-  const trace=el("details");trace.append(el("summary","実行トレース"),el("pre",s.trace.map(x=>x.join(" / ")).join("\n")),
+  area.append(runControls(r,next=>{
+    if(conversation.state.run?.id===next.id)conversation.updateRun(conversation.state,next);
+    result(next);
+  }));
+  const trace=el("details");trace.append(el("summary","実行トレース"),el("h3","入力"),el("pre",JSON.stringify(r.input,null,2)),
+    el("pre",s.trace.map(x=>x.join(" / ")).join("\n")),
     el("pre",JSON.stringify(s.events,null,2)));area.append(trace);
   showProperties("result");
 }
 async function init(){
   meta=await api("init");doc=meta.doc;current=doc.main;
-  if(chatEditor && location.hash==="#agent"){
+  if(location.hash==="#agent"){
     const found=Object.entries(doc.graphs).find(([,graph])=>Object.values(graph.nodes).some(n=>n.op==="Perform" && n.ref==="AgentPrepare"));
     if(found)current=found[0];
   }
   loadDefinitions();
   selected=g().entry;
-  if(chatEditor){
-    $("exportGraph").hidden=false;
-    $("exportGraph").onclick=exportGraph;
-    $("asPlan").hidden=true;
-    $("model").replaceChildren(new Option("動作デモ","demo"),new Option("ローカルLLM","local"));
-    $("skill").closest("label").hidden=true;
-  }
-  $("skill").value=meta.skill;$("input").value=JSON.stringify(meta.sample,null,2);
+  const projectPicker=$("project");
+  for(const [id,title] of Object.entries(meta.projects))projectPicker.add(new Option(title,id));
+  projectPicker.value=meta.project;
+  projectPicker.onchange=()=>{location.href="/?project="+encodeURIComponent(projectPicker.value);};
+  $("exportGraph").onclick=exportGraph;
+  $("model").value=doc.agent?"demo":"fixture-invalid";
+  $("skill").value=meta.skill;
+  $("workspacePath").textContent=meta.workspace;
+  $("input").oninput=()=>inputDrafts.set(current,$("input").value);
+  conversation=new ConversationPanel();
+  for(const button of document.querySelectorAll("[data-close]"))button.onclick=()=>button.closest("dialog").close();
+  $("exportForm").onsubmit=async event=>{
+    event.preventDefault();
+    const submit=$("exportSubmit");
+    if(submit.disabled)return;
+    submit.disabled=true;
+    $("exportError").textContent="";
+    try{
+      const saved=await api("export-text",{id:exportRunId,file:$("destination").value});
+      $("exportDialog").close();
+      say("保存しました · "+saved.file);
+    }catch(error){$("exportError").textContent=error.message;}
+    finally{submit.disabled=false;}
+  };
   $("asPlan").onclick=()=>{
     try{
-      const source=runtimeDocument(); const input=JSON.parse($("input").value);
-      if(source.main==="apply_plan")throw Error("先に手順として渡す開始グラフを選択してください");
-      $("input").value=JSON.stringify([source,input]);doc.main="apply_plan";changeGraph("apply_plan");
+      const source={...runtimeDocument(),main:current}, input=JSON.parse($("input").value);
+      inputDrafts.set("apply_plan",JSON.stringify([source,input],null,2));
+      changeGraph("apply_plan");
       say("手順と入力をセットしました");
     }catch(e){say(e.message,true);}
   };
   $("newGraph").onclick=()=>dialog(true);$("add").onclick=()=>dialog(false);
+  $("addTool").disabled=!meta.agent_available;
+  $("addTool").onclick=()=>toolDialog().catch(error=>say(error.message,true));
   $("newDefinition").onclick=()=>definitionDialog();
   $("toggleProperties").onclick=()=>{
     if(!$("properties").hidden){hideProperties();return;}
@@ -596,8 +1011,16 @@ async function init(){
     button.onclick=()=>showProperties(button.dataset.properties);
   }
   for(const path of ["check","save"])$(path).onclick=async()=>{try{await api(path,{doc:runtimeDocument(path==="save")});say(path==="save"?"保存しました":"配線は有効です");}catch(e){say(e.message,true);}};
-  $("run").onclick=async()=>{try{$("run").disabled=true;say("実行中");const r=await api("start",{doc:runtimeDocument(),input:JSON.parse($("input").value),settings:{model:$("model").value,chat_model:$("model").value,skill:$("skill").value}});
-    result(r);await refreshHistory();say(r.state.status==="waiting"?"回答待ち":r.state.status==="done"?"実行完了":"実行エラー",r.state.status==="error");}catch(e){say(e.message,true);}finally{$("run").disabled=false;}};
+  $("run").onclick=async()=>{
+    if(viewOf(g())){conversation.select(current,viewOf(g()));conversation.open(true);return;}
+    try{
+      $("run").disabled=true;say("実行中");
+      const started=await startRun(current,{input:JSON.parse($("input").value)});
+      const r=await followRun(started,result);await refreshHistory();
+      const labels={waiting:"回答待ち",done:"実行完了",cancelled:"停止しました",error:"実行エラー"};
+      say(labels[r.state.status],r.state.status==="error");
+    }catch(e){say(e.message,true);}finally{$("run").disabled=false;}
+  };
   const view=$("view"), menu=$("contextMenu");
   view.addEventListener("contextmenu",event=>{
     event.preventDefault();
@@ -628,12 +1051,18 @@ async function init(){
   });
   view.addEventListener("scroll",()=>{if(!menu.hidden)hideContextMenu(true);});
   document.addEventListener("keydown",e=>{
-    if(e.key!=="Escape" || $("creator").open)return;
+    if(e.key!=="Escape" || document.querySelector("dialog[open]"))return;
     if(!menu.hidden){e.preventDefault();hideContextMenu(true);}
     else if(armed){armed=null;draw();}
     else if(!$("properties").hidden)hideProperties();
   });
   window.addEventListener("resize",()=>{if(!menu.hidden)hideContextMenu(true);wires();});
-  draw();await refreshHistory();
+  draw();updateExecutionGraph();await refreshHistory();
+  const runId=parameters.get("run")??parameters.get("turn");
+  if(runId){
+    const run=await api("run/"+encodeURIComponent(runId));
+    if(run.conversation)restoreConversation(run);
+    else result(run);
+  }
 }
 init().catch(e=>say(e.message,true));

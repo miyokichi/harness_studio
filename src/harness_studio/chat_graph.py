@@ -1,0 +1,171 @@
+"""Editable chat graph definitions and validation for CLI export."""
+
+import re
+
+from .chat_types import CHAT_EFFECTS, agent_options
+from .domain import EFFECTS, OPS, SUMS, TYPES
+from .examples import chain, graph, node
+from .kernel import Error, Kernel
+
+
+GRAPH_KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, CHAT_EFFECTS)
+
+
+def agent_graph(tool_graph):
+    flow = graph("AttachedTurn", "Text",
+        skills=node("Perform", "AgentSkills", next="memory"),
+        memory=node("Perform", "AgentRecall", next="prepare"),
+        prepare=node("Perform", "AgentPrepare", next="start"),
+        start=node("Case", "AgentStart", model="model", preview="end"),
+        model=node("Perform", "AgentModel", next="reply"),
+        reply=node("Case", "AgentReply", tools="tool", answer="validate"),
+        validate=node("Perform", "AgentValidate", next="end"),
+        tool=node("Apply", tool_graph, next="after"),
+        after=node("Case", "AfterTool", model="model", more="tool", limit="end"),
+        end=node("Return"))
+    for key, xy in {"skills": [24, 24], "memory": [260, 24], "prepare": [508, 24], "start": [750, 24],
+                    "model": [260, 185], "reply": [508, 185], "tool": [750, 185],
+                    "after": [750, 345], "validate": [508, 345], "end": [990, 24]}.items():
+        flow["nodes"][key]["xy"] = xy
+    return flow
+
+
+def tool_graph():
+    return graph("ToolQueue", "AfterTool",
+        gate=node("Perform", "AgentToolGate", next="route"),
+        route=node("Case", "ToolGate", ready="tool", confirm="approve"),
+        approve=node("Perform", "AgentApproveTool", next="decision"),
+        decision=node("Case", "ToolApproval", allow="tool", deny="skip"),
+        tool=node("Perform", "AgentTool", next="end"),
+        skip=node("Perform", "AgentSkipTool", next="end"),
+        end=node("Return"))
+
+
+def direct_tool_graph(dispatch):
+    return graph("ToolRequest", "Text",
+        call=node("Apply", "start_tool", next="dispatch"),
+        dispatch=node("Apply", dispatch, next="route"),
+        route=node("Case", "AfterTool", model="output", more="more", limit="end"),
+        more=node("Apply", dispatch, next="route"),
+        output=node("Apply", "tool_output", next="end"), end=node("Return"))
+
+
+def tool_nodes(graphs, tool):
+    if not isinstance(tool, str) or not tool.strip():
+        raise Error("ツール名を指定してください")
+    if not isinstance(graphs, dict):
+        raise Error("グラフ一覧が不正です")
+
+    used = set(graphs)
+
+    def unique(base):
+        name, suffix = base, 2
+        while name in used:
+            name = f"{base}_{suffix}"
+            suffix += 1
+        used.add(name)
+        return name
+
+    for key, existing in graphs.items():
+        if existing.get("tool") == tool and (existing.get("in"), existing.get("out")) == ("ToolArguments", "Text"):
+            return {"main": key, "graphs": {}}
+
+    added = {}
+    bridge = next((key for key, item in graphs.items() if item.get("tool_bridge") is True
+                   and (item.get("in"), item.get("out")) == ("ToolRequest", "Text")), None)
+    if bridge is None:
+        dispatch = unique("agent_tool")
+        bridge = unique("call_tool")
+        added[dispatch] = tool_graph()
+        added[bridge] = dict(direct_tool_graph(dispatch), tool_bridge=True)
+    slug = re.sub(r"[^A-Za-z0-9_]+", "_", tool).strip("_") or "request"
+    name = unique(f"tool_{slug}")
+    added[name] = dict(graph("ToolArguments", "Text",
+        request=dict(node("Apply", "@tool_request", next="call"), tool=tool),
+        call=node("Apply", bridge, next="end"), end=node("Return")), tool=tool)
+    return {"main": name, "graphs": added}
+
+
+def chat_graph():
+    return {"main": "chat", "agent": agent_options({}), "graphs": {
+        "chat": graph("Turn", "Text",
+            command=node("Perform", "AgentCommand", next="route"),
+            route=node("Case", "CommandReply", turn="attachment", result="end"),
+            attachment=node("Perform", "ReadAttachment", next="agent"),
+            agent=dict(node("Apply", "little_agent", next="learn"), keep=True),
+            learn=node("Perform", "AgentRemember", next="end"), end=node("Return")),
+        "little_agent": agent_graph("agent_tool"),
+        "agent_tool": tool_graph(),
+        "call_tool": dict(direct_tool_graph("agent_tool"), tool_bridge=True),
+        "tool_catalog": chain("Text", "Text", ("Perform", "AgentToolCatalog")),
+        "mcp_resources": chain("Text", "Text", ("Perform", "AgentMcpResources"))}}
+
+
+def upgrade_default_graphs(graphs):
+    """Add the new stages to the original sample at its customary attachment points."""
+    agent = graphs.get("little_agent", {})
+    nodes = agent.get("nodes", {})
+    tool = nodes.get("tool", {})
+    if tool.get("op") != "Perform" or tool.get("ref") != "AgentTool" or "agent_tool" in graphs:
+        return
+    examples = chat_graph()["graphs"]
+    for name in ("agent_tool", "call_tool", "tool_catalog", "mcp_resources"):
+        graphs.setdefault(name, examples[name])
+    tool.update(op="Apply", ref="agent_tool")
+
+    if agent["entry"] == "prepare" and not {"skills", "memory"} & nodes.keys():
+        nodes.update(skills=dict(node("Perform", "AgentSkills", next="memory"), xy=[24, 505]),
+                     memory=dict(node("Perform", "AgentRecall", next="prepare"), xy=[260, 505]))
+        agent["entry"] = "skills"
+    reply = nodes.get("reply", {})
+    if reply.get("op") == "Case" and reply.get("ref") == "AgentReply" and "validate" not in nodes:
+        nodes["validate"] = dict(node("Perform", "AgentValidate", next=reply["edges"]["answer"]), xy=[24, 345])
+        reply["edges"]["answer"] = "validate"
+
+    chat = graphs.get("chat", {})
+    main = chat.get("nodes", {})
+    if (chat.get("entry") == "n0" and main.get("n0", {}).get("ref") == "ReadAttachment"
+            and main.get("n1", {}).get("ref") == "little_agent" and main.get("n2", {}).get("op") == "Return"
+            and main["n0"]["edges"].get("next") == "n1" and main["n1"]["edges"].get("next") == "n2"
+            and not main["n1"].get("keep") and not {"command", "route", "learn"} & main.keys()):
+        main["command"] = dict(node("Perform", "AgentCommand", next="route"), xy=[24, 200])
+        main["route"] = dict(node("Case", "CommandReply", turn="n0", result="n2"), xy=[260, 200])
+        main["learn"] = dict(node("Perform", "AgentRemember", next="n2"), xy=[500, 200])
+        main["n1"].update(keep=True, edges={"next": "learn"})
+        chat["entry"] = "command"
+
+
+def open_chat_graph(doc):
+    """Expand legacy calls in the editor copy while keeping saved runs intact."""
+    graphs = doc["graphs"]
+    upgrade_default_graphs(graphs)
+    call = graphs.get("call_tool")
+    if call is not None and call.get("entry") == "call" and call.get("nodes", {}).get("call", {}).get("ref") == "start_tool":
+        call.setdefault("tool_bridge", True)
+    nodes = [n for g in graphs.values() for n in g["nodes"].values()]
+    legacy = [n for n in nodes if n["op"] == "Perform" and n.get("ref") == "LittleAgent"]
+    if legacy and not any(n["op"] == "Handle" and n.get("effect") == "LittleAgent" for n in nodes):
+        name = "little_agent"
+        suffix = 2
+        while name in graphs:
+            name = f"little_agent_{suffix}"
+            suffix += 1
+        dispatch = "agent_tool"
+        suffix = 2
+        while dispatch in graphs:
+            dispatch = f"agent_tool_{suffix}"
+            suffix += 1
+        graphs[name] = agent_graph(dispatch)
+        graphs[dispatch] = tool_graph()
+        for n in legacy:
+            n.update(op="Apply", ref=name)
+    doc["agent"] = agent_options(doc.get("agent", {}))
+    return doc
+
+
+def validate_cli_graph(doc):
+    GRAPH_KERNEL.validate(doc)
+    main = doc["graphs"][doc["main"]]
+    if (main["in"], main["out"]) != ("Turn", "Text"):
+        raise Error("チャットの開始グラフは Turn → Text で接続してください")
+    return agent_options(doc.get("agent", {}))

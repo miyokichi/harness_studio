@@ -108,6 +108,10 @@ class Kernel:
             if arg not in (self.types | self.sums) or b not in (self.types | self.sums):
                 raise Error("動的手順の入出力型が不正です")
             a = self.pair(f"Plan<{arg},{b}>", arg)
+        elif op == "Apply" and ref == "@tool_request":
+            if not isinstance(n.get("tool"), str) or not n["tool"].strip():
+                raise Error("ツール名を指定してください")
+            a, b = "ToolArguments", "ToolRequest"
         elif op == "Apply" and ref in self.ops:
             a, b = self.ops[ref][:2]
         elif op in ("Apply", "Handle"):
@@ -156,7 +160,7 @@ class Kernel:
                         elif op == "Handle":
                             found |= required[ref] - {n["effect"]}
                             found |= required[n["handler"]]
-                        elif op == "Apply" and ref in graphs:
+                        elif op == "Apply" and ref != "@tool_request" and ref in graphs:
                             found |= required[ref]
                     if found - required[name]:
                         required[name] |= found
@@ -213,6 +217,8 @@ class Kernel:
             if ref in self.ops:
                 _, result_type, function = self.ops[ref]
                 return CallFunction(ref, function, result_type)
+            if ref == "@tool_request":
+                return CallFunction(ref, lambda arguments: {"name": node["tool"], "arguments": arguments}, "ToolRequest")
             if ref == "@plan":
                 program, value = value
                 self.validate(program, self.external | set(node.get("needs", [])))

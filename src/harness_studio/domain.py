@@ -55,13 +55,16 @@ def parse_model(pair):
 
 
 # Nominal types have JSON validators. Sums and products are checked recursively.
-from .chat_types import CHAT_EFFECTS, agent_state, chat_input, tool_queue
+from .chat_types import CHAT_EFFECTS, agent_state, chat_input, start_tool, tool_output, tool_queue, tool_request
 
-TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue,
+TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue, "ToolRequest": tool_request, "ToolArguments": lambda v: isinstance(v, dict),
          "Turn": chat_input, "AttachedTurn": lambda v: chat_input(v) and isinstance(v.get("attachment"), str), "Draft": valid_draft, "Checked": lambda d: valid_draft(d) and fits(d),
          "Text": lambda s: isinstance(s, str), "Decision": lambda s: s in CHOICES}
 SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
         "AgentReply": {"tools": "ToolQueue", "answer": "Text"},
+        "ToolGate": {"ready": "ToolQueue", "confirm": "ToolQueue"},
+        "ToolApproval": {"allow": "ToolQueue", "deny": "ToolQueue"},
+        "CommandReply": {"turn": "Turn", "result": "Text"},
         "AfterTool": {"model": "AgentState", "more": "ToolQueue", "limit": "Text"},
         "Review": {"ok": "Checked", "invalid": "Draft"},
         "Parsed": {"valid": "Decision", "invalid": "Draft"},
@@ -69,6 +72,8 @@ SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
         "Outcome": {"accepted": "Checked", "stopped": "Text"}}
 
 OPS = {
+    "start_tool": ("ToolRequest", "ToolQueue", start_tool),
+    "tool_output": ("AgentState", "Text", tool_output),
     "decline_tools": ("ToolQueue", "Text", lambda q: "ツール要求を実行せず終了しました（" + q["calls"][0]["name"] + "）"),
     "layout": ("Draft", "Review", review),
     "split": ("Draft", "Draft", split),

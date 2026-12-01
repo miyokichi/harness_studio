@@ -107,8 +107,9 @@ def chat(args: argparse.Namespace, graph: ChatGraph | None = None) -> None:
     confirm = _make_confirm(config.stop_hotkey)
     memory = build_memory_store(config, enabled=not args.no_memory)
 
-    profile = _select_profile_at_launch(config, args.agent)
-    agent = build_agent(config, profile, confirm, stop, memory=memory)
+    profile = _select_profile_at_launch(config, args.agent or (graph.options["profile"] if graph else None))
+    capabilities = graph.capabilities() if graph else {}
+    agent = build_agent(config, profile, confirm, stop, memory=memory, **capabilities)
     session = ChatSession(agent, graph=graph)
     registry = CommandRegistry(config.commands_dir, config.global_commands_dir)
     ctx = CommandContext(session=session, registry=registry, active_agent=profile.name)
@@ -117,7 +118,7 @@ def chat(args: argparse.Namespace, graph: ChatGraph | None = None) -> None:
         switched = agents.resolve_active(config, name)
         # The same store: switching agent changes capability, not what is
         # remembered, and the transcript carries on.
-        session.switch_agent(build_agent(config, switched, confirm, stop, memory=memory))
+        session.switch_agent(build_agent(config, switched, confirm, stop, memory=memory, **capabilities))
         ctx.active_agent = switched.name
         if switched.builtin:
             return f"Switched to '{switched.name}' (all library skills & tools)."

@@ -108,9 +108,9 @@ class AgentConfig:
     mcp_config_paths: tuple[Path, ...] = ()
 
     @classmethod
-    def from_env(cls) -> "AgentConfig":
+    def from_env(cls, workspace: Path | None = None) -> "AgentConfig":
         load_dotenv()
-        workspace = Path(os.getenv("LITTLE_AGENT_WORKSPACE", ".")).resolve()
+        workspace = Path(os.getenv("LITTLE_AGENT_WORKSPACE", ".")).resolve() if workspace is None else workspace.resolve()
         configured_log_dir = Path(os.getenv("LITTLE_AGENT_LOG_DIR", "logs"))
         log_dir = configured_log_dir if configured_log_dir.is_absolute() else workspace / configured_log_dir
         log_dir = log_dir.resolve()

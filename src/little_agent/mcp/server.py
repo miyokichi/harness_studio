@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import os
 import sys
 import threading
@@ -129,6 +130,8 @@ class McpAgentServer:
         auto_approve: bool = False,
         allow_any_path: bool = False,
         agent_factory: Any = None,
+        graph: Any = None,
+        model_client: Any = None,
     ) -> None:
         self.config = config
         self.profile = profile
@@ -136,6 +139,8 @@ class McpAgentServer:
         self.auto_approve = auto_approve
         self.grant_policy = GrantPolicy.from_config(config, allow_any=allow_any_path)
         self._agent_factory = agent_factory or self._build_agent
+        self._graph = graph
+        self._model_client = model_client
         self._write_lock = threading.Lock()
         self._calls: dict[Any, _CancelFlag] = {}
         self._calls_lock = threading.Lock()
@@ -240,7 +245,13 @@ class McpAgentServer:
             print(f"[mcp] denied '{tool_name}' (needs confirmation; no human at this server).")
             return False
 
-        return build_agent(task_config, self.profile, confirm, stop)
+        capabilities = self._graph.capabilities() if self._graph is not None else {}
+        agent = build_agent(task_config, self.profile, confirm, stop, llm=self._model_client, **capabilities)
+        if self._graph is None:
+            return agent
+        from little_agent.graph import GraphAgent
+
+        return GraphAgent(agent, self._graph)
 
     def _call(self, request_id: Any, arguments: dict[str, Any], flag: _CancelFlag) -> None:
         try:
@@ -293,6 +304,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Define the serve-mcp options (shared with the ``little-agent`` CLI)."""
 
     parser.add_argument("--agent", help="Agent profile to serve (default: the whole library).")
+    parser.add_argument("--graph", type=Path, help="Run a graph exported from Harness Studio.")
     parser.add_argument(
         "--auto-approve",
         action="store_true",
@@ -337,13 +349,18 @@ def run(args: argparse.Namespace) -> None:
         pass
 
     config = AgentConfig.from_env()
+    graph = None
+    if getattr(args, "graph", None):
+        from little_agent.graph import ChatGraph
+
+        graph = ChatGraph.load(args.graph)
     config = with_cli_paths(config, args.readable_path, args.writable_path)
     config.workspace.mkdir(parents=True, exist_ok=True)
-    profile = agents.resolve_active(config, args.agent)
+    profile = agents.resolve_active(config, args.agent or (graph.options["profile"] if graph else None))
     auto_approve = args.auto_approve or _env_flag("LITTLE_AGENT_MCP_AUTO_APPROVE")
     allow_any_path = args.allow_any_path or _env_flag("LITTLE_AGENT_MCP_ALLOW_ANY_PATH")
     server = McpAgentServer(
-        config, profile, protocol_out, auto_approve=auto_approve, allow_any_path=allow_any_path
+        config, profile, protocol_out, auto_approve=auto_approve, allow_any_path=allow_any_path, graph=graph
     )
     print(
         f"[mcp] serving agent '{profile.name}' over stdio (workspace {config.workspace}; "

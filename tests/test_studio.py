@@ -3,6 +3,9 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+from shutil import copytree, ignore_patterns
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -30,6 +33,90 @@ class StudioTests(unittest.TestCase):
         r = self.run_policy("fixed_policy")
         self.assertEqual(r["state"]["value"]["value"]["pages"], [[0,1],[2,3]])
         self.assertEqual(self.store.replay(r["id"])["events"], 0)
+
+    def test_studio_without_little_agent(self):
+        root = Path(self.tmp.name)
+        source = Path(__file__).resolve().parents[1] / "src" / "harness_studio"
+        copytree(source, root / source.name, ignore=ignore_patterns("__pycache__"))
+        script = """
+import json
+import sys
+from http.server import ThreadingHTTPServer
+from importlib.util import find_spec
+from pathlib import Path
+from threading import Thread
+from unittest.mock import patch
+from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path.cwd()))
+assert find_spec("little_agent") is None
+from harness_studio.app import main
+from harness_studio.domain import SAMPLE
+from harness_studio.examples import chain
+from harness_studio.store import KERNEL
+
+serve_forever = ThreadingHTTPServer.serve_forever
+
+def check_standalone(server):
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def api(path, data=None):
+        body = None if data is None else json.dumps(data).encode()
+        request = Request(base + "/api/" + path, body, {"Content-Type": "application/json"})
+        with urlopen(request, timeout=3) as response:
+            return json.load(response)
+
+    worker = Thread(target=serve_forever, args=(server,), daemon=True)
+    worker.start()
+    try:
+        with urlopen(base, timeout=3) as response:
+            assert response.geturl() == base
+            assert b'id="view"' in response.read()
+        harness = api("init")
+        assert harness["agent_available"] is False
+        run = api("start", {"doc": harness["doc"], "input": harness["sample"], "settings": {}})
+        assert run["state"]["value"]["tag"] == "accepted", run["state"]
+        assert api("replay", {"id": run["id"]})["value"] == run["state"]["value"]
+        chat = api("init?project=2")
+        assert chat["doc"]["graphs"]["chat"]["view"]["kind"] == "conversation"
+        chat["doc"]["agent"]["instructions"] = "Updated instructions"
+        chat["doc"]["graphs"]["chat"].pop("view")
+        assert api("save?project=2", {"doc": chat["doc"]}) == {"ok": True}
+        saved = api("init?project=2")["doc"]
+        assert saved["graphs"]["chat"]["view"]["kind"] == "conversation"
+        assert api("check?project=2", {"doc": saved}) == {"ok": True}
+        assert api("export-graph", {"doc": saved})["agent"]["instructions"] == "Updated instructions"
+
+        review = chain("Text", "Text", ("Apply", "test_draft"), ("Perform", "Human"), ("Apply", "test_text"))
+        review["view"] = {"kind": "conversation", "input": "Text", "output": "value"}
+        doc = {"main": "review", "graphs": {"review": review}}
+        with patch.dict(KERNEL.ops, test_draft=("Text", "Draft", lambda _: SAMPLE),
+                        test_text=("Decision", "Text", str)):
+            assert api("check", {"doc": doc}) == {"ok": True}
+            turn = api("start", {"doc": doc, "interaction": {"message": "review"}, "settings": {}})
+            assert turn["state"]["status"] == "waiting"
+            answer = api("resume", {"id": turn["id"], "step": turn["state"]["pending"]["step"], "answer": "Split"})
+            assert answer["id"] == turn["id"] and answer["conversation"]["reply"] == "Split"
+            assert api("replay", {"id": turn["id"]})["value"] == "Split"
+            followup = api("start", {"doc": doc, "interaction": {"message": "again", "parent": turn["id"]}, "settings": {}})
+            assert followup["id"] != turn["id"] and followup["input"] == "again"
+            assert followup["conversation"]["history"] == [
+                {"role": "user", "content": "review"}, {"role": "assistant", "content": "Split"}]
+            assert api("run/" + turn["id"])["conversation"] == answer["conversation"]
+            assert api("export-text", {"id": turn["id"], "file": "answer.txt"}) == {"file": "answer.txt"}
+            assert (Path(harness["workspace"]) / "answer.txt").read_text(encoding="utf-8") == "Split"
+        assert "little_agent" not in sys.modules
+    finally:
+        server.shutdown()
+        worker.join()
+
+sys.argv = ["harness-studio", "--port", "0"]
+with patch("harness_studio.app.ThreadingHTTPServer.serve_forever", check_standalone):
+    main()
+"""
+        result = subprocess.run([sys.executable, "-I", "-S", "-c", script], cwd=root,
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_interpret_defers_function_and_state_changes_until_execution(self):
         self.doc["main"] = "fixed_policy"

@@ -1,0 +1,112 @@
+"""Bindings between an execution panel and a graph's typed input and output."""
+
+from .kernel import Error
+
+
+CONVERSATION_INPUTS = {"Text": {"message": "入力全体"},
+                       "Turn": {"message": "message", "attachment": "file", "history": "history"}}
+CONVERSATION_OUTPUTS = {"Text": {"value": "出力全体"},
+                        "Turn": {"message": "message"},
+                        "AttachedTurn": {"message": "message", "attachment": "attachment"}}
+TURN_VIEW = {"kind": "conversation", "input": "Turn", "output": "value",
+             "attachment": True, "history": True}
+USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "estimated_tokens")
+
+
+def conversation_view(graph):
+    view = graph.get("view", {"kind": "form"})
+    if not isinstance(view, dict) or view.get("kind") not in ("form", "conversation"):
+        raise Error("実行画面の表示形式が不正です")
+    if view["kind"] == "form":
+        return None
+    input_type = view.get("input")
+    if input_type != graph["in"] or input_type not in CONVERSATION_INPUTS:
+        raise Error("会話の入力を Text または Turn 型につないでください")
+    if view.get("output") not in CONVERSATION_OUTPUTS.get(graph["out"], {}):
+        raise Error("会話の返答をテキストの出力につないでください")
+    for key in ("attachment", "history"):
+        enabled = view.get(key, False)
+        if type(enabled) is not bool or (enabled and key not in CONVERSATION_INPUTS[input_type]):
+            raise Error("会話の添付と履歴を渡すには Turn 型の入力が必要です")
+    return view
+
+
+def run_conversation(run):
+    settings = run["settings"]
+    conversation = settings.get("conversation")
+    if conversation is None:
+        if not settings.get("chat_turn"):
+            return None
+        # Runs written by the old chat screen already contain the transcript in their Turn input.
+        value = run["input"]
+        conversation = {"message": value["message"], "file": value.get("file", ""),
+                        "history": value.get("history", []), "output": "value"}
+    if run["state"]["status"] != "done":
+        return conversation
+    output = run["state"]["value"]
+    binding = conversation["output"]
+    control = next((event["answer"].get("control", {}) for event in reversed(run["state"]["events"])
+                    if event["op"] == "AgentCommand" and event["answer"].get("control")), {})
+    usage = {key: conversation.get("previous_usage", {}).get(key, 0) for key in USAGE_FIELDS}
+    for event in run["state"]["events"]:
+        if event["op"] == "AgentModel" and (measured := event["answer"].get("usage")):
+            for key in USAGE_FIELDS[:-1]:
+                usage[key] += measured[key]
+            if measured["estimated"]:
+                usage["estimated_tokens"] += measured["total_tokens"]
+    return dict(conversation, reply=output if binding == "value" else output[binding], control=control, usage=usage)
+
+
+def conversation_input(doc, request, settings, load_run):
+    name = doc["main"]
+    view = conversation_view(doc["graphs"][name])
+    if view is None:
+        raise Error("このグラフの実行画面を「会話」に設定してください")
+    message, file = request["message"], request.get("file", "")
+    if not isinstance(message, str) or not message.strip():
+        raise Error("メッセージを入力してください")
+    if not isinstance(file, str) or (file and not view.get("attachment")):
+        raise Error("このグラフの実行画面では添付を使えません")
+
+    history = []
+    profile = None
+    usage = {}
+    parent_id = request.get("parent")
+    if parent_id:
+        parent = load_run(parent_id)
+        previous = run_conversation(parent)
+        if (previous is None or "reply" not in previous
+                or run_project(parent) != settings["project"] or parent["doc"]["main"] != name
+                or parent["settings"].get("workspace") != settings["workspace"]):
+            raise Error("同じ作業フォルダとグラフの完了した会話を選んでください")
+        control = previous["control"]
+        if not control.get("clear"):
+            usage = previous["usage"]
+            input_entry = {"role": "user", "content": previous["message"]}
+            if previous["file"]:
+                input_entry["file"] = previous["file"]
+                for event in parent["state"]["events"]:
+                    if event["op"] == "ReadAttachment" and "attachment" in event["answer"]:
+                        input_entry["attachment"] = event["answer"]["attachment"]
+                        break
+            history = [*previous["history"], input_entry, {"role": "assistant", "content": previous["reply"]}]
+        if doc.get("agent", {}).get("profile", "") == parent["doc"].get("agent", {}).get("profile", ""):
+            profile = control.get("profile") or previous.get("active_profile")
+
+    record = {"message": message, "file": file, "history": history, "output": view["output"],
+              "active_profile": profile, "previous_usage": usage}
+    if view["input"] == "Text":
+        return message, record
+    prompt_history = []
+    if view.get("history"):
+        for entry in history:
+            content = entry["content"]
+            if "attachment" in entry:
+                content += "\n\n📎 " + entry["file"] + "\n" + entry["attachment"]
+            prompt_history.append({"role": entry["role"], "content": content})
+    return {"message": message, "file": file, "history": prompt_history}, record
+
+
+def run_project(run):
+    settings = run["settings"]
+    return settings.get("project", 2 if settings.get("chat_turn") else None)

@@ -14,14 +14,11 @@ from .kernel import Error, Kernel, digest
 
 KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, set(EFFECTS) - {"Judge"})
 BUILD = hashlib.sha256(b"".join(
-    files(package).joinpath(name).read_bytes()
-    for package, names in (
-        (__package__, ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py", "chat_types.py")),
-        ("little_agent", ("agent.py", "graph.py", "llm.py", "messages.py", "tools/base.py")),
-        (__package__, ("lean/Contracts.lean",)),
-    )
-    for name in names
+    files(__package__).joinpath(name).read_bytes()
+    for name in ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py",
+                 "chat_graph.py", "chat_types.py", "agent_runtime.py", "lean/Contracts.lean")
 )).hexdigest()
+HUMAN_EFFECTS = {"Human", "AgentApproveTool"}
 
 
 class Store:
@@ -68,7 +65,8 @@ class Store:
         except Error as exc:
             r["state"].update(status="error", error=str(exc))
 
-    def start(self, doc, value, settings):
+    def start(self, doc, value, settings, *, dispatch=True):
+        settings = {key: value for key, value in settings.items() if key != "_approved_tool"}
         if "agent" in doc:
             settings = dict(settings, agent=agent_options(doc["agent"]))
         r = {"id": uuid.uuid4().hex, "doc": doc, "revision": digest(doc), "build": BUILD,
@@ -76,17 +74,21 @@ class Store:
         self.drive(r)
         with self.transaction() as db:
             self.save(db, r)
-        return self.pump(r["id"])
+        return self.pump(r["id"]) if dispatch else r
 
     def consume(self, rid, step, answer, human=True, claim=None):
         with self.transaction() as db:
             r = self.load(db, rid)
             s, p = r["state"], r["state"].get("pending", {})
             expected = "waiting" if human else "dispatching"
-            if r["build"] != BUILD or s["status"] != expected or p.get("step") != step or (p["op"] == "Human") != human:
+            if r["build"] != BUILD or s["status"] != expected or p.get("step") != step or (p["op"] in HUMAN_EFFECTS) != human:
                 raise Error("この要求は再開できません（処理済み、または版の不一致）")
             if not human and r.get("claim") != claim:
                 raise Error("外部要求の実行権が更新されました")
+            if p["op"] == "AgentApproveTool":
+                if answer not in ("allow", "deny"):
+                    raise Error("ツールの許可または拒否を選んでください")
+                answer = {"tag": answer, "value": p["input"]}
             KERNEL.reply(r["doc"], s, answer)
             r.pop("claim", None)
             r.pop("claimed_at", None)
@@ -99,14 +101,17 @@ class Store:
             with self.transaction() as db:
                 r = self.load(db, rid)
                 s, p = r["state"], r["state"].get("pending")
-                if s["status"] != "waiting" or p["op"] == "Human":
+                if s["status"] != "waiting" or p["op"] in HUMAN_EFFECTS:
                     return r
                 claim = uuid.uuid4().hex
                 r.update(claim=claim, claimed_at=time.time())
                 s["status"] = "dispatching"
                 self.save(db, r)
             try:
-                answer = self.adapter(p["op"], p["input"], f"{rid}-{p['step']}", r["settings"])
+                settings = r["settings"]
+                if p["op"] == "AgentTool":
+                    settings = dict(settings, _approved_tool=self.approved_tool(s["events"]))
+                answer = self.adapter(p["op"], p["input"], f"{rid}-{p['step']}", settings)
                 self.consume(rid, p["step"], answer, human=False, claim=claim)
             except Exception as exc:
                 with self.transaction() as db:
@@ -117,23 +122,42 @@ class Store:
                     self.save(db, r)
                 return r
 
-    def retry(self, rid, step):
+    @staticmethod
+    def approved_tool(events):
+        for event in reversed(events):
+            if event["op"] in ("AgentTool", "AgentSkipTool"):
+                return None
+            if event["op"] == "AgentApproveTool":
+                return event["input"]["calls"][0] if event["answer"]["tag"] == "allow" else None
+        return None
+
+    def retry(self, rid, step, *, dispatch=True):
         with self.transaction() as db:
             r = self.load(db, rid)
             s = r["state"]
             pending = s.get("pending", {})
             expired = s["status"] == "dispatching" and time.time() - r.get("claimed_at", 0) > 180
-            if (r["build"] != BUILD or pending.get("step") != step or pending.get("op") == "Human"
+            if (r["build"] != BUILD or pending.get("step") != step or pending.get("op") in HUMAN_EFFECTS
                     or not (s["status"] in ("waiting", "error") or expired)):
                 raise Error("再送できません。通信処理中の場合は3分後に確認してください")
             s.update(status="waiting")
             s.pop("error", None)
             self.save(db, r)
-        return self.pump(rid)
+        return self.pump(rid) if dispatch else r
 
-    def resume(self, rid, step, answer):
-        self.consume(rid, step, answer)
-        return self.pump(rid)
+    def resume(self, rid, step, answer, *, dispatch=True):
+        run = self.consume(rid, step, answer)
+        return self.pump(rid) if dispatch else run
+
+    def cancel(self, rid):
+        with self.transaction() as db:
+            run = self.load(db, rid)
+            if run["state"]["status"] in ("waiting", "dispatching"):
+                run["state"].update(status="cancelled")
+                run.pop("claim", None)
+                run.pop("claimed_at", None)
+                self.save(db, run)
+        return run
 
     def replay(self, rid):
         old = self.get(rid)

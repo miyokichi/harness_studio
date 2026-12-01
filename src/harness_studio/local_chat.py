@@ -1,58 +1,13 @@
-"""Editable chat graphs and the little_agent operations behind their nodes."""
+"""Workspace operations and the optional little-agent runtime adapter."""
+from importlib.util import find_spec
 import os
 import tempfile
 from pathlib import Path
-
-from little_agent.agent import Agent
-from little_agent.config import AgentConfig
-from little_agent.graph import ChatEffects, read_attachment, turn_prompt
-from little_agent.llm import LocalRuleClient, OpenAICompatibleChatClient
-from little_agent.skills.loader import SkillLoader
-from little_agent.tools import ToolContext
+from threading import Lock
 
 from .adapters import dispatch
 from .chat_types import CHAT_EFFECTS, agent_options
-from .examples import chain, graph, node
-
-
-def agent_graph():
-    flow = graph("AttachedTurn", "Text",
-        prepare=node("Perform", "AgentPrepare", next="start"),
-        start=node("Case", "AgentStart", model="model", preview="end"),
-        model=node("Perform", "AgentModel", next="reply"),
-        reply=node("Case", "AgentReply", tools="tool", answer="end"),
-        tool=node("Perform", "AgentTool", next="after"),
-        after=node("Case", "AfterTool", model="model", more="tool", limit="end"),
-        end=node("Return"))
-    for key, xy in {"prepare": [24, 24], "start": [260, 24], "end": [508, 24],
-                    "model": [24, 185], "reply": [260, 185], "tool": [508, 185],
-                    "after": [260, 345]}.items():
-        flow["nodes"][key]["xy"] = xy
-    return flow
-
-
-def chat_graph():
-    return {"main": "chat", "agent": agent_options({}), "graphs": {
-        "chat": chain("Turn", "Text", ("Perform", "ReadAttachment"), ("Apply", "little_agent")),
-        "little_agent": agent_graph()}}
-
-
-def open_chat_graph(doc):
-    """Expand legacy calls in the editor copy while keeping saved runs intact."""
-    graphs = doc["graphs"]
-    nodes = [n for g in graphs.values() for n in g["nodes"].values()]
-    legacy = [n for n in nodes if n["op"] == "Perform" and n.get("ref") == "LittleAgent"]
-    if legacy and not any(n["op"] == "Handle" and n.get("effect") == "LittleAgent" for n in nodes):
-        name = "little_agent"
-        suffix = 2
-        while name in graphs:
-            name = f"little_agent_{suffix}"
-            suffix += 1
-        graphs[name] = agent_graph()
-        for n in legacy:
-            n.update(op="Apply", ref=name)
-    doc["agent"] = agent_options(doc.get("agent", {}))
-    return doc
+from .kernel import Error
 
 
 class Workspace:
@@ -60,37 +15,101 @@ class Workspace:
         self.root = Path(root).resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError("作業フォルダを指定してください")
-        self.context = ToolContext(self.root)
+        self.agent_available = find_spec("little_agent") is not None
+        self._hotkey_available = find_spec("pynput") is not None
+        self.cancelled = None
+        self.cancel_run = None
+        self._active = {}
+        self._lock = Lock()
+
+    def require_agent(self):
+        if not self.agent_available:
+            raise Error("チャットの実行には little_agent が必要です")
 
     def effect(self, op, value, request_id, settings):
         if op not in CHAT_EFFECTS and op != "LittleAgent":
             return dispatch(op, value, request_id, settings)
         if settings.get("workspace") != str(self.root):
             raise ValueError("この実行を開始した作業フォルダで開いてください")
-        if op == "ReadAttachment":
-            return read_attachment(value, self.context)
-        model = os.getenv("LLM_MODEL", "local-model")
-        base = os.getenv("LLM_BASE_URL", "http://127.0.0.1:8080/v1")
-        key = os.getenv("LLM_API_KEY", "local")
+        self.require_agent()
         options = agent_options(settings.get("agent", {}))
-        config = AgentConfig(model, self.root, True, key, base, max_tool_steps=options["max_steps"])
+        profile_name = settings.get("conversation", {}).get("active_profile")
+        if profile_name:
+            options["profile"] = profile_name
+        if op == "AgentCommand" and (not options["commands"] or not value["message"].lstrip().startswith("/")):
+            return {"tag": "turn", "value": value}
+        if op == "AgentRemember" and not options["memory"]:
+            return value[1]
+
+        from little_agent.control import StopController
+        from little_agent.graph import ChatEffects, read_attachment, turn_prompt
+        from little_agent.tools import ToolContext
+
+        from .agent_runtime import agent_command, studio_agent, studio_config
+
+        config = studio_config(self.root)
+        if op == "ReadAttachment":
+            return read_attachment(value, ToolContext(self.root, config.readable_paths, config.writable_paths))
+        rid = request_id.rsplit("-", 1)[0]
+        stop = StopController(config.stop_hotkey)
+        with self._lock:
+            self._active.setdefault(rid, set()).add(stop)
         mode = settings.get("chat_model", "demo")
-        if mode == "demo":
-            client = LocalRuleClient()
-        elif mode == "local":
-            client = OpenAICompatibleChatClient(key, base, timeout=90)
-        else:
-            raise ValueError("モデル設定が不正です")
-        agent = Agent(config, SkillLoader([]), llm=client, core_tools=set(options["tools"]))
-        if op == "LittleAgent":
-            if mode == "demo" and value.get("file"):
-                return value["attachment"]
-            instruction, context, history = turn_prompt(value, mode == "demo")
-            result = agent.run(instruction, context=context, history=history)
-            if result.text.startswith("LLM request failed:"):
-                raise ValueError(result.text)
-            return result.text
-        return ChatEffects(agent, options, demo=mode == "demo").dispatch(op, value)
+        try:
+            if self.cancelled is not None and self.cancelled(rid):
+                raise Error("実行を停止しました")
+            if self._hotkey_available and op in {"AgentModel", "AgentTool", "AgentRemember", "AgentMcpResources"}:
+                stop.arm()
+            agent, profile = studio_agent(config, options, mode, stop)
+            if agent.logger is not None:
+                agent.logger.session_id = f"studio-{rid}"
+            if stop.triggered:
+                raise Error("実行を停止しました")
+            if op == "AgentCommand":
+                return agent_command(agent, profile, value, options, settings.get("conversation", {}).get("previous_usage", {}))
+            if op == "LittleAgent":
+                if mode == "demo" and value.get("file"):
+                    return value["attachment"]
+                instruction, context, history = turn_prompt(value, mode == "demo")
+                result = agent.run(instruction, context=context, history=history)
+                if result.text.startswith("LLM request failed:"):
+                    raise ValueError(result.text)
+                return result.text
+            return ChatEffects(agent, options, demo=mode == "demo",
+                               restore_approval=settings.get("_approved_tool")).dispatch(op, value)
+        finally:
+            if stop.triggered and self.cancel_run is not None:
+                self.cancel_run(rid)
+            stop.disarm()
+            with self._lock:
+                self._active[rid].discard(stop)
+                if not self._active[rid]:
+                    del self._active[rid]
+
+    def stop(self, rid):
+        with self._lock:
+            for stop in self._active.get(rid, ()):
+                stop.request_stop()
+
+    def catalog(self, settings, connect):
+        self.require_agent()
+        from .agent_runtime import catalog, studio_agent, studio_config
+
+        options = agent_options(settings)
+        config = studio_config(self.root)
+        result = catalog(config, options)
+        if connect:
+            agent, _ = studio_agent(config, options, "local")
+            result["tools"] = agent.tools.names()
+            result["status"] = agent.mcp.describe() if agent.mcp is not None else "なし"
+            result["warnings"] = agent.mcp.warnings() if agent.mcp is not None else []
+        return result
+
+    def tool_library(self):
+        self.require_agent()
+        from .agent_runtime import studio_config, tool_library
+
+        return tool_library(studio_config(self.root))
 
     def save_answer(self, name, answer):
         if not isinstance(name, str) or not name.strip() or Path(name).is_absolute():

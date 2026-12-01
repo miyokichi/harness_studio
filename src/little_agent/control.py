@@ -63,4 +63,7 @@ class StopController:
                 pass
 
     def _on_activate(self) -> None:
+        self.request_stop()
+
+    def request_stop(self) -> None:
         self._event.set()

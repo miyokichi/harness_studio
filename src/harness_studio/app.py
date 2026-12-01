@@ -3,74 +3,182 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
-from urllib.parse import urlsplit
+from threading import Lock, Thread
+from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from little_agent.graph import ChatGraph
-
+from .chat_graph import chat_graph, open_chat_graph, tool_nodes, validate_cli_graph
 from .chat_types import STUDIO_TOOLS, agent_options
 from .domain import CHOICES, EFFECTS, OPS, SAMPLE, SKILL, SUMS, TYPES
 from .examples import example
+from .execution_views import (CONVERSATION_INPUTS, CONVERSATION_OUTPUTS, TURN_VIEW,
+                              conversation_input, conversation_view, run_conversation, run_project)
 from .kernel import Error
-from .local_chat import Workspace, chat_graph, open_chat_graph
+from .local_chat import Workspace
 from .slides import pptx_bytes
-from .store import KERNEL, Store
+from .store import HUMAN_EFFECTS, KERNEL, Store
 
 PACKAGE_DIR = Path(__file__).resolve().parent
+PROJECTS = {1: ("PPT レイアウト", example), 2: ("little-agent", chat_graph)}
+TURN_SAMPLE = {"message": "ファイル一覧", "file": "", "history": []}
+SAMPLES = {"Draft": SAMPLE, "Text": "", "Turn": TURN_SAMPLE, "AttachedTurn": dict(TURN_SAMPLE, attachment=""),
+           "ToolArguments": {}, "ToolRequest": {"name": "list_dir", "arguments": {"path": "."}}}
 
 
 class App(BaseHTTPRequestHandler):
-    def send_data(self, raw, mime, code=200):
+    def send_data(self, raw, mime, code=200, headers=None):
         self.send_response(code)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(raw)
 
-    def json(self, obj, code=200):
-        self.send_data(json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8", code)
+    def json(self, obj, code=200, headers=None):
+        raw = b"" if code == 202 and obj is None else json.dumps(obj, ensure_ascii=False).encode()
+        self.send_data(raw, "application/json; charset=utf-8", code, headers)
 
     def local(self):
         return self.headers.get("Host") in {f"{name}:{self.server.server_port}" for name in ("127.0.0.1","localhost")}
 
-    def graph_doc(self, chat):
-        with self.server.store.transaction() as db:
-            row = db.execute("select doc from project where id=?", (2 if chat else 1,)).fetchone()
-        if row:
-            doc = json.loads(row[0])
-            return open_chat_graph(doc) if chat else doc
-        return chat_graph() if chat else example()
+    def local_action(self):
+        origin = self.headers.get("Origin")
+        return self.local() and (not origin or origin == "http://" + self.headers["Host"])
 
-    def chat_run(self, rid, completed=False):
-        run = self.server.store.get(rid)
-        if (run["settings"].get("workspace") != str(self.server.workspace.root)
-                or not run["settings"].get("chat_turn")):
-            raise Error("この作業フォルダの会話を選んでください")
-        if completed and run["state"]["status"] != "done":
-            raise Error("回答が完了していません")
-        return run
+    def project_id(self):
+        query = urlsplit(self.path).query
+        project = int(parse_qs(query).get("project", [2 if query == "chat" else 1])[0])
+        if project not in PROJECTS:
+            raise Error("プロジェクトが見つかりません")
+        return project
+
+    def graph_doc(self, project):
+        with self.server.store.transaction() as db:
+            row = db.execute("select doc from project where id=?", (project,)).fetchone()
+        doc = json.loads(row[0]) if row else PROJECTS[project][1]()
+        if project == 2:
+            open_chat_graph(doc)
+            main = doc["graphs"][doc["main"]]
+            if (main["in"], main["out"]) == ("Turn", "Text") and not any("view" in g for g in doc["graphs"].values()):
+                main["view"] = dict(TURN_VIEW)
+        elif "agent" in doc:
+            doc["agent"] = agent_options(doc["agent"])
+        return doc
+
+    def publication(self, data):
+        protocol = data["protocol"]
+        if protocol not in ("a2a", "mcp"):
+            raise Error("A2A または MCP を選んでください")
+        service = None
+        if data.get("doc") is not None:
+            self.server.workspace.require_agent()
+            from .agent_host import publish
+
+            service = publish(self.server.workspace.root, protocol, data["doc"], data.get("model", "local"),
+                              self.server.server_port)
+        with self.server.publication_lock:
+            previous = self.server.publications.pop(protocol, None)
+            if service is not None:
+                self.server.publications[protocol] = service
+        if previous is not None and hasattr(previous, "close"):
+            previous.close()
+        return {"published": self.published_urls()}
+
+    def published_urls(self):
+        return {name: f"http://127.0.0.1:{self.server.server_port}/{name}"
+                for name in getattr(self.server, "publications", {}).copy()}
+
+    def protocol_request(self, path, payload):
+        service = getattr(self.server, "publications", {}).get(path[1:])
+        if service is None:
+            return self.json({"error": "このアドレスで公開中のグラフがありません"}, 404)
+        if not service.authorized(self.headers.get("Authorization")):
+            return self.json({"error": "unauthorized"}, 401)
+        if path == "/a2a":
+            return self.json(service.handle(payload))
+        status, result, session = service.request(payload, self.headers.get("Mcp-Session-Id"))
+        return self.json(result, status, {"Mcp-Session-Id": session} if session else None)
+
+    def do_DELETE(self):
+        if not self.local_action():
+            return self.json({"error": "local only"}, 403)
+        service = getattr(self.server, "publications", {}).get("mcp")
+        if urlsplit(self.path).path != "/mcp" or service is None:
+            return self.json({"error": "not found"}, 404)
+        if not service.authorized(self.headers.get("Authorization")):
+            return self.json({"error": "unauthorized"}, 401)
+        session = self.headers.get("Mcp-Session-Id")
+        if not session or not service.close(session):
+            return self.json({"error": "MCP session not found"}, 404)
+        return self.json(None, 202)
+
+    @staticmethod
+    def run_data(run):
+        return dict(run, project=run_project(run), conversation=run_conversation(run))
+
+    def start_run(self, data):
+        doc = data["doc"]
+        settings = dict(data["settings"], project=self.project_id(), workspace=str(self.server.workspace.root))
+        settings.pop("chat_turn", None)
+        settings.pop("conversation", None)
+        if "interaction" in data:
+            value, settings["conversation"] = conversation_input(doc, data["interaction"], settings, self.server.store.get)
+        else:
+            value = data["input"]
+        run = self.server.store.start(doc, value, settings, dispatch=not data.get("background"))
+        return self.schedule(run) if data.get("background") else self.run_data(run)
+
+    def schedule(self, run):
+        state = run["state"]
+        if state["status"] == "waiting" and state["pending"]["op"] not in HUMAN_EFFECTS:
+            Thread(target=self.server.store.pump, args=(run["id"],), daemon=True).start()
+        return self.run_data(run)
+
+    def export_text(self, data):
+        run = self.server.store.get(data["id"])
+        if run["settings"].get("workspace") != str(self.server.workspace.root):
+            raise Error("この作業フォルダの実行を選んでください")
+        if run["state"]["status"] != "done":
+            raise Error("実行が完了していません")
+        conversation = run_conversation(run)
+        value = conversation["reply"] if conversation is not None else run["state"]["value"]
+        if not isinstance(value, str):
+            raise Error("保存するテキスト出力がありません")
+        return {"file": self.server.workspace.save_answer(data["file"], value)}
 
     def do_GET(self):
         if not self.local():
             return self.json({"error":"local only"}, 403)
         path = urlsplit(self.path).path
         store = self.server.store
+        if path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+            service = getattr(self.server, "publications", {}).get("a2a")
+            return self.json(service.card) if service is not None else self.json({"error": "not found"}, 404)
         if path == "/api/init":
-            chat = urlsplit(self.path).query == "chat"
-            return self.json({"doc": self.graph_doc(chat),
-                              "agent_tools": STUDIO_TOOLS,
-                              "workspace": str(self.server.workspace.root),
-                              "sample": {"message":"ファイル一覧", "file":"", "history":[]} if chat else SAMPLE,
-                              "skill": SKILL, "ops": {k:v[:2] for k,v in OPS.items()},
-                              "effects": EFFECTS,"sums":SUMS,"types":list(TYPES)+list(SUMS), "choices": CHOICES})
-        if path.startswith("/api/chat/"):
             try:
-                return self.json(self.chat_run(path.split("/")[-1]))
-            except Error as exc:
-                return self.json({"error": str(exc)}, 404)
+                project = self.project_id()
+            except ValueError as exc:
+                return self.json({"error": str(exc)}, 400)
+            doc = self.graph_doc(project)
+            return self.json({"doc": doc, "project": project,
+                              "projects": {i: title for i, (title, _) in PROJECTS.items()},
+                              "agent_tools": STUDIO_TOOLS, "agent_defaults": agent_options({}),
+                              "agent_available": self.server.workspace.agent_available,
+                              "workspace": str(self.server.workspace.root),
+                              "sample": SAMPLES.get(doc["graphs"][doc["main"]]["in"]), "samples": SAMPLES,
+                              "conversation_inputs": CONVERSATION_INPUTS, "conversation_outputs": CONVERSATION_OUTPUTS,
+                              "skill": SKILL, "ops": {k:v[:2] for k,v in OPS.items()},
+                              "effects": EFFECTS,"sums":SUMS,"types":list(TYPES)+list(SUMS), "choices": CHOICES,
+                              "human_effects": sorted(HUMAN_EFFECTS), "published": self.published_urls()})
         if path == "/api/runs":
             return self.json(store.history())
+        if path == "/api/tool-library":
+            try:
+                return self.json(self.server.workspace.tool_library())
+            except (OSError, ValueError) as exc:
+                return self.json({"error": str(exc)}, 400)
         if path.startswith("/exports/") and path.endswith(".pptx"):
             try:
                 run = store.get(path.split("/")[-1][:-5])
@@ -85,19 +193,19 @@ class App(BaseHTTPRequestHandler):
                 return self.json({"error":str(exc)}, 400)
         if path.startswith("/api/run/"):
             try:
-                return self.json(store.get(path.split("/")[-1]))
+                return self.json(self.run_data(store.get(path.split("/")[-1])))
             except Error as exc:
                 return self.json({"error":str(exc)},404)
-        files = {"/":("chat.html","text/html"), "/chat.js":("chat.js","application/javascript"),
-                 "/editor":("index.html","text/html"), "/ui.js":("ui.js","application/javascript"), "/style.css":("style.css","text/css")}
+        files = {"/": ("index.html", "text/html"), "/editor": ("index.html", "text/html"),
+                 "/ui.js": ("ui.js", "application/javascript"), "/conversation.js": ("conversation.js", "application/javascript"),
+                 "/style.css": ("style.css", "text/css")}
         if path not in files:
             return self.json({"error":"not found"},404)
         name, mime = files[path]
         self.send_data((PACKAGE_DIR / "static" / name).read_bytes(), mime + "; charset=utf-8")
 
     def do_POST(self):
-        origin = self.headers.get("Origin")
-        if not self.local() or (origin and origin != "http://" + self.headers["Host"]):
+        if not self.local_action():
             return self.json({"error":"local only"},403)
         store = self.server.store
         try:
@@ -106,48 +214,43 @@ class App(BaseHTTPRequestHandler):
                 raise Error("JSONリクエストが必要です")
             data = json.loads(self.rfile.read(length))
             path = urlsplit(self.path).path
-            if path == "/api/chat":
-                history = []
-                if data.get("parent"):
-                    parent = self.chat_run(data["parent"], completed=True)
-                    old = parent["input"]
-                    previous = old["message"]
-                    if old.get("file"):
-                        for event in parent["state"]["events"]:
-                            if event["op"] == "ReadAttachment" and "attachment" in event["answer"]:
-                                previous += "\n\n📎 " + old["file"] + "\n" + event["answer"]["attachment"]
-                                break
-                    history = [*old.get("history", []), {"role":"user","content":previous},
-                               {"role":"assistant","content":parent["state"]["value"]}]
-                value = {"message": data["message"], "file": data.get("file", ""), "history": history}
-                doc = self.graph_doc(True)
-                result = store.start(doc, value, {"chat_turn": True, "workspace": str(self.server.workspace.root),
-                                                  "chat_model": data.get("model", "demo")})
-            elif path == "/api/export-answer":
-                run = self.chat_run(data["id"], completed=True)
-                result = {"file": self.server.workspace.save_answer(data["file"], run["state"]["value"])}
+            if path in ("/a2a", "/mcp"):
+                return self.protocol_request(path, data)
+            if path == "/api/publish":
+                result = self.publication(data)
+            elif path == "/api/export-text":
+                result = self.export_text(data)
+            elif path == "/api/agent-catalog":
+                result = self.server.workspace.catalog(data["agent"], data.get("connect", False))
+            elif path == "/api/tool-node":
+                result = tool_nodes(data["graphs"], data["tool"])
             elif path == "/api/export-graph":
-                graph = ChatGraph(data["doc"])
-                result = dict(graph.doc, agent=graph.options)
+                doc = data["doc"]
+                result = dict(doc, agent=validate_cli_graph(doc))
             elif path in ("/api/save", "/api/check"):
-                KERNEL.validate(data["doc"])
-                chat = urlsplit(self.path).query == "chat"
-                if chat:
-                    agent_options(data["doc"].get("agent", {}))
-                    main = data["doc"]["graphs"][data["doc"]["main"]]
-                    if (main["in"], main["out"]) != ("Turn", "Text"):
-                        raise Error("チャットの開始グラフは Turn → Text で接続してください")
+                doc = data["doc"]
+                KERNEL.validate(doc)
+                if "agent" in doc:
+                    agent_options(doc["agent"])
+                for graph in doc["graphs"].values():
+                    conversation_view(graph)
                 if path.endswith("save"):
                     with store.transaction() as db:
-                        db.execute("insert or replace into project values (?,?)", (2 if chat else 1, json.dumps(data["doc"])))
+                        db.execute("insert or replace into project values (?,?)", (self.project_id(), json.dumps(doc)))
                 result = {"ok": True}
-            elif self.path == "/api/start":
-                result = store.start(data["doc"], data["input"], dict(data["settings"], chat_turn=False, workspace=str(self.server.workspace.root)))
-            elif self.path == "/api/resume":
-                result = store.resume(data["id"],data["step"],data["answer"])
-            elif self.path == "/api/retry":
-                result = store.retry(data["id"], data["step"])
-            elif self.path == "/api/replay":
+            elif path == "/api/start":
+                result = self.start_run(data)
+            elif path == "/api/resume":
+                run = store.resume(data["id"], data["step"], data["answer"], dispatch=not data.get("background"))
+                result = self.schedule(run) if data.get("background") else self.run_data(run)
+            elif path == "/api/retry":
+                run = store.retry(data["id"], data["step"], dispatch=not data.get("background"))
+                result = self.schedule(run) if data.get("background") else self.run_data(run)
+            elif path == "/api/cancel":
+                run = store.cancel(data["id"])
+                self.server.workspace.stop(run["id"])
+                result = self.run_data(run)
+            elif path == "/api/replay":
                 result = store.replay(data["id"])
             else:
                 return self.json({"error":"not found"},404)
@@ -177,8 +280,12 @@ def main():
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), App)
+    server.publications = {}
+    server.publication_lock = Lock()
     server.workspace = Workspace(args.workspace if args.workspace is not None else default_workspace())
     server.store = Store(args.db, server.workspace.effect)
+    server.workspace.cancelled = lambda rid: server.store.get(rid)["state"]["status"] == "cancelled"
+    server.workspace.cancel_run = server.store.cancel
     url = f"http://127.0.0.1:{server.server_port}"
     print(url, flush=True)
     if args.open:
@@ -188,4 +295,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        for service in server.publications.copy().values():
+            if hasattr(service, "close"):
+                service.close()
         server.server_close()

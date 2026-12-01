@@ -6,15 +6,11 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
-from harness_studio.chat_types import CHAT_EFFECTS, agent_options
-from harness_studio.domain import EFFECTS, OPS, SUMS, TYPES
-from harness_studio.kernel import Error, Kernel
+from harness_studio.chat_graph import GRAPH_KERNEL, validate_cli_graph
+from harness_studio.kernel import Error
 from little_agent.agent import Agent, RunResult, _Execution
 from little_agent.messages import Message, tool_image_message
 from little_agent.tools import ReadFileTool, ToolContext
-
-
-GRAPH_KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, CHAT_EFFECTS)
 
 
 def read_attachment(turn, context: ToolContext):
@@ -29,7 +25,9 @@ def read_attachment(turn, context: ToolContext):
 
 def turn_prompt(turn, demo=False):
     file = turn.get("file")
-    context = {"file": file, "text": turn["attachment"]} if file else None
+    context = turn.get("context")
+    if file:
+        context = dict(context or {}, file=file, text=turn["attachment"])
     history = [Message(role=m["role"], content=m["content"]) for m in turn.get("history", [])]
     return ("list workspace" if demo else turn["message"]), context, history
 
@@ -37,34 +35,86 @@ def turn_prompt(turn, demo=False):
 class ChatEffects:
     """The operations exposed by chat graphs in the CLI and Studio preview."""
 
-    def __init__(self, agent: Agent, options, *, demo=False, cli=False):
+    def __init__(self, agent: Agent, options, *, demo=False, cli=False, restore_approval=None):
         self.agent = agent
+        self.options = options
         self.instructions = options["instructions"]
-        self.tools = set(options["tools"])
-        if cli:
+        self.tools = None if options.get("profile_tools") else set(options["tools"])
+        if cli and self.tools is not None:
             self.tools.update(options["cli_tools"])
         self.max_steps = min(options["max_steps"], max(agent.config.max_tool_steps, 1))
         self.demo = demo
         self.execution = _Execution()
+        self.restore_approval = restore_approval
 
     def dispatch(self, op, value):
+        if op == "AgentCommand":
+            # The CLI dispatches slash commands before sending the turn to its graph.
+            return {"tag": "turn", "value": value}
         if op == "ReadAttachment":
             config = self.agent.config
             context = ToolContext(config.workspace, config.readable_paths, config.writable_paths)
             return read_attachment(value, context)
+        if op == "AgentSkills":
+            instruction, context, _ = turn_prompt(value, self.demo)
+            text = self.agent._compose_prompt(instruction, context)
+            return dict(value, skill_prompts=[skill.as_prompt() for skill in self.agent.skills.select_for_text(text)])
+        if op == "AgentRecall":
+            return dict(value, memory_sections=[list(section) for section in self.agent.memory.sections()])
         if op == "AgentPrepare":
             return self.prepare(value)
         if op == "AgentModel":
             return self.model(value)
         if op == "AgentTool":
             return self.tool(value)
+        if op == "AgentSkipTool":
+            return self.tool(value, skip=True)
+        if op == "AgentToolGate":
+            return {"tag": "confirm" if self.needs_approval(value) else "ready", "value": value}
+        if op == "AgentApproveTool":
+            call = value["calls"][0]
+            approved = self.agent.confirm(call["name"], call["arguments"])
+            self.execution.approved |= approved
+            return {"tag": "allow" if approved else "deny", "value": value}
+        if op == "AgentValidate":
+            return self.finish(value).text
+        if op == "AgentRemember":
+            turn, answer = value
+            if self.options.get("memory") and self.agent.memory.enabled:
+                messages = [Message(role="user", content=turn["message"]), Message(role="assistant", content=answer)]
+                self.agent.memory.learn(messages, self.agent.llm, self.agent.config.model)
+            return answer
+        if op == "AgentToolCatalog":
+            tools = self.agent.tools if self.tools is None else self.agent.tools.restricted_to(self.tools)
+            return json.dumps(tools.openai_schemas(), ensure_ascii=False, indent=2)
+        if op == "AgentMcpResources":
+            if "list_mcp_resources" not in self.agent.tools.names():
+                return "MCP リソースを提供する接続先がありません"
+            call = {"id": "resources", "name": "list_mcp_resources", "arguments": {"server": value} if value else {}}
+            reply, _ = self.agent.tool_step(call, self.execution, tool_names=self.tools)
+            return reply.content
         raise Error(f"little-agent に登録されていないグラフ操作: {op}")
+
+    def needs_approval(self, value):
+        call = value["calls"][0]
+        name = call["name"]
+        return (self.agent.config.require_confirmation and not self.execution.approved
+                and (self.tools is None or name in self.tools) and name in self.agent.tools.names()
+                and self.agent.tools.get(name).requires_confirmation)
+
+    def finish(self, answer, schema=None):
+        if self.agent.logger:
+            self.agent.logger.log_conversation("final_answer", content=answer)
+        schema = self.options.get("output_schema") if schema is None else schema
+        return RunResult(answer) if schema is None else self.agent._structured_result(answer, schema)
 
     def prepare(self, turn):
         if self.demo and turn.get("file"):
             return {"tag": "preview", "value": turn["attachment"]}
         instruction, context, history = turn_prompt(turn, self.demo)
-        messages = self.agent.prepare_messages(instruction, context, history=history, tool_names=self.tools)
+        messages = self.agent.prepare_messages(instruction, context, self.options.get("output_schema"), history,
+                                               tool_names=self.tools, skill_prompts=turn.get("skill_prompts"),
+                                               memory_sections=turn.get("memory_sections"))
         if self.instructions:
             messages[0].content += "\n\n" + self.instructions
         state = {"step": 0, "messages": [asdict(m) for m in messages]}
@@ -77,13 +127,19 @@ class ChatEffects:
         messages = [Message(**m) for m in value["messages"]]
         reply = self.agent.model_step(messages, step, tool_names=self.tools)
         if not reply.tool_calls:
-            return {"tag": "answer", "value": reply.content or "(no response)"}
+            return {"tag": "answer", "value": reply.content or "(no response)", "usage": self.agent.last_usage}
         state = {"step": step, "calls": reply.tool_calls, "messages": [*value["messages"], asdict(reply)]}
-        return {"tag": "tools", "value": state}
+        return {"tag": "tools", "value": state, "usage": self.agent.last_usage}
 
-    def tool(self, value):
+    def tool(self, value, skip=False):
         call, *remaining = value["calls"]
-        reply, images = self.agent.tool_step(call, self.execution, tool_names=self.tools)
+        if skip:
+            reply = Message(role="tool", content=f"[{call['name']}]\nCancelled by user.", tool_call_id=call["id"])
+            images = ()
+        else:
+            if self.restore_approval is not None:
+                self.execution.approved = call == self.restore_approval
+            reply, images = self.agent.tool_step(call, self.execution, tool_names=self.tools)
         batch_images = [*value.get("images", []), *([call["name"], uri] for uri in images)]
         state = {"step": value["step"], "messages": [*value["messages"], asdict(reply)]}
         if remaining:
@@ -100,35 +156,46 @@ class ChatEffects:
 
 class ChatGraph:
     def __init__(self, doc):
-        GRAPH_KERNEL.validate(doc)
-        main = doc["graphs"][doc["main"]]
-        if (main["in"], main["out"]) != ("Turn", "Text"):
-            raise Error("チャットの開始グラフは Turn → Text で接続してください")
-        self.options = agent_options(doc.get("agent", {}))
+        self.options = validate_cli_graph(doc)
         self.doc = doc
 
     @classmethod
     def load(cls, path: Path):
         return cls(json.loads(path.read_text(encoding="utf-8-sig")))
 
-    def run(self, agent: Agent, text: str, history: Sequence[Message]) -> RunResult:
-        turn = {"message": text, "file": "", "history": [
+    def capabilities(self):
+        return {"skill_names": self.options["skills"], "mcp_servers": self.options["mcp_servers"]}
+
+    def run(self, agent: Agent, text: str, history: Sequence[Message] = (), *, context=None, output_schema=None) -> RunResult:
+        turn = {"message": text, "file": "", "context": context, "history": [
             {"role": m.role, "content": m.content} for m in history
         ]}
         state = GRAPH_KERNEL.initial(self.doc, turn)
-        effects = ChatEffects(agent, self.options, cli=True)
+        schema = self.options["output_schema"] if output_schema is None else output_schema
+        effects = ChatEffects(agent, dict(self.options, output_schema=schema), cli=True)
         agent.stop.reset()
         agent.stop.arm()
         try:
             while not agent.stop.triggered:
                 GRAPH_KERNEL.drive(self.doc, state)
                 if state["status"] == "done":
-                    if agent.logger:
-                        agent.logger.log_conversation("final_answer", content=state["value"])
-                    return RunResult(state["value"])
+                    if not any(event["op"] == "AgentValidate" for event in state["events"]):
+                        return effects.finish(state["value"])
+                    return RunResult(state["value"]) if schema is None else agent._structured_result(state["value"], schema)
                 pending = state["pending"]
                 answer = effects.dispatch(pending["op"], pending["input"])
                 GRAPH_KERNEL.reply(self.doc, state, answer)
             return RunResult(agent._stop_message())
         finally:
             agent.stop.disarm()
+
+
+class GraphAgent:
+    """The task interface used by the A2A and MCP hosts, backed by a graph."""
+
+    def __init__(self, agent, graph):
+        self.agent = agent
+        self.graph = graph
+
+    def run(self, instruction, context=None, output_schema=None):
+        return self.graph.run(self.agent, instruction, context=context, output_schema=output_schema)

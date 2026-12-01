@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from little_agent import agents as agent_profiles
+from little_agent.logging import UsageTotals
 
 if TYPE_CHECKING:
     from little_agent.agent import Agent
@@ -64,6 +65,7 @@ class CommandContext:
     registry: "CommandRegistry"
     active_agent: str | None = None
     activate: Callable[[str], str] | None = None
+    usage: UsageTotals | None = None
 
     @property
     def agent(self) -> "Agent":
@@ -291,14 +293,14 @@ def _cmd_tools(ctx: CommandContext, args: str) -> DispatchResult:
 
 def _cmd_usage(ctx: CommandContext, args: str) -> DispatchResult:
     logger = ctx.agent.logger
-    if logger is None:
+    totals = ctx.usage if ctx.usage is not None else logger.usage_totals if logger is not None else None
+    if totals is None:
         return DispatchResult(output="Logging is disabled, so no usage totals are tracked.")
-    totals = logger.usage_totals
     estimated = ""
     if totals.estimated_tokens:
         estimated = f" (of which ~{totals.estimated_tokens} estimated)"
     lines = [
-        f"Session usage (session {logger.session_id}):",
+        f"Session usage (session {logger.session_id}):" if ctx.usage is None else "Conversation usage:",
         f"  prompt     : {totals.prompt_tokens}",
         f"  completion : {totals.completion_tokens}",
         f"  total      : {totals.total_tokens}{estimated}",

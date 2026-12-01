@@ -1,21 +1,30 @@
 import json
 import os
 from pathlib import Path
+from shutil import which
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
 from unittest.mock import Mock, patch
 
 from harness_studio.examples import chain, node
-from harness_studio.local_chat import Workspace, chat_graph, open_chat_graph
+from harness_studio.app import App
+from harness_studio.chat_graph import chat_graph, open_chat_graph, tool_nodes
+from harness_studio.execution_views import TURN_VIEW, conversation_input, run_conversation
+from harness_studio.local_chat import Workspace
 from harness_studio.store import Store
 from little_agent.agent import Agent
+from little_agent.a2a.client import A2AClient
 from little_agent.config import AgentConfig
 from little_agent.graph import ChatGraph
+from little_agent.mcp.client import McpClient
+from little_agent.mcp.manager import shutdown_shared
+from little_agent.mcp.transport import HttpTransport
 from little_agent.session import ChatSession
 from little_agent.skills.loader import SkillLoader
-from little_agent.tools import ListDirTool, ToolRegistry, ToolResult
+from little_agent.tools import ListDirTool, ToolRegistry, ToolResult, default_tools
 
 
 class ChatTests(unittest.TestCase):
@@ -49,7 +58,8 @@ class ChatTests(unittest.TestCase):
         nodes["decline"] = node("Apply", "decline_tools", next="end")
         run = self.store.start(doc, {"message": "一覧"}, self.settings)
         self.assertIn("実行せず終了", run["state"]["value"])
-        self.assertEqual([e["op"] for e in run["state"]["events"]], ["ReadAttachment", "AgentPrepare", "AgentModel"])
+        self.assertEqual([e["op"] for e in run["state"]["events"]],
+                         ["ReadAttachment", "AgentSkills", "AgentRecall", "AgentPrepare", "AgentModel"])
         self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
 
     def test_profile_and_multi_tool_limit(self):
@@ -61,15 +71,17 @@ class ChatTests(unittest.TestCase):
             self.assertIn("回答は箇条書きで。", messages[0].content)
             self.assertEqual(tools.names(), ["read_file"])
             return {"tool_calls": calls}
-        with patch("harness_studio.local_chat.LocalRuleClient.complete", side_effect=model_step):
+        with patch("little_agent.llm.LocalRuleClient.complete", side_effect=model_step):
             run = self.store.start(doc, {"message": "一覧"}, self.settings)
         events = run["state"]["events"]
-        self.assertEqual([e["op"] for e in events], ["ReadAttachment", "AgentPrepare", "AgentModel", "AgentTool", "AgentTool"])
-        self.assertIn("Unknown tool", events[-2]["answer"]["value"]["messages"][-1]["content"])
-        self.assertEqual(events[-1]["input"]["calls"], calls[1:])
+        tool_events = [e for e in events if e["op"] == "AgentTool"]
+        self.assertEqual([e["op"] for e in events if e["op"] in ("AgentToolGate", "AgentTool")],
+                         ["AgentToolGate", "AgentTool"] * 2)
+        self.assertIn("Unknown tool", tool_events[0]["answer"]["value"]["messages"][-1]["content"])
+        self.assertEqual(tool_events[1]["input"]["calls"], calls[1:])
         self.assertEqual(run["state"]["value"], "Stopped after 1 tool step(s).")
         self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
-        for invalid in ({"tools": ["write_file"]}, {"max_steps": 0}):
+        for invalid in ({"tools": [1]}, {"max_steps": 0}):
             with self.assertRaises(ValueError):
                 self.store.start(dict(doc, agent=invalid), {"message": "一覧"}, self.settings)
 
@@ -124,6 +136,181 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(self.run_chat("../test.db")["state"]["status"], "error")
         with self.assertRaises(ValueError):
             self.workspace.save_answer("../elsewhere.txt", "x")
+
+    def test_workspace_profile_loads_skill_tools_and_memory_and_validates_output(self):
+        skill = self.root / "skills" / "sample"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# Sample\n\n## Instructions\nFollow the sample rule.", encoding="utf-8")
+        (skill / "echo.py").write_text('print(\'{"ok":true,"content":"skill result"}\')', encoding="utf-8")
+        (skill / "tools.json").write_text(json.dumps({"tools": [{"name": "skill_echo", "description": "Sample",
+            "script": "echo.py", "requires_confirmation": True}]}), encoding="utf-8")
+        (self.root / "memory.md").write_text("Workspace fact.", encoding="utf-8")
+        doc = chat_graph()
+        doc["agent"].update(profile="default", profile_tools=True, memory=True, skills=["sample"], mcp_servers=[],
+                            output_schema={"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}})
+
+        def complete(model, messages, tools):
+            self.assertIn("Follow the sample rule", messages[0].content)
+            self.assertIn("Workspace fact", messages[0].content)
+            self.assertIn("Required output format", messages[0].content)
+            self.assertIn("skill_echo", tools.names())
+            if messages[-1].role == "tool":
+                self.assertIn("skill result", messages[-1].content)
+                return {"content": '{"ok":true}'}
+            return {"tool_calls": [{"name": "skill_echo", "arguments": {}}]}
+
+        env = {"LITTLE_AGENT_SKILL_LIBRARY_DIR": str(skill.parent), "LITTLE_AGENT_AUTO_LEARNING": "false",
+               "LITTLE_AGENT_REQUIRE_CONFIRMATION": "true", "LITTLE_AGENT_ENABLE_LOGGING": "false",
+               "LITTLE_AGENT_GLOBAL_MEMORY_PATH": str(self.root / "global_memory.md"),
+               "LITTLE_AGENT_GLOBAL_PROFILE_PATH": str(self.root / "global_profile.md")}
+        with patch.dict(os.environ, env), patch("little_agent.llm.OpenAICompatibleChatClient.complete", side_effect=complete):
+            run = self.store.start(doc, {"message": "sample"}, dict(self.settings, chat_model="local"))
+            pending = run["state"]["pending"]
+            self.assertEqual(pending["op"], "AgentApproveTool")
+            self.assertEqual(pending["input"]["calls"][0]["name"], "skill_echo")
+            restarted = Store(self.store.path, Workspace(self.root).effect)
+            completed = restarted.resume(run["id"], pending["step"], "allow")
+        self.assertEqual(json.loads(completed["state"]["value"]), {"ok": True})
+        self.assertEqual(restarted.replay(run["id"])["value"], completed["state"]["value"])
+
+    def test_direct_tool_denial_and_cancel_prevent_side_effects(self):
+        doc = dict(chat_graph(), main="call_tool")
+        doc["agent"].update(profile="default", profile_tools=True)
+        request = {"name": "write_file", "arguments": {"path": "new.txt", "content": "ok"}}
+        with patch.dict(os.environ, {"LITTLE_AGENT_REQUIRE_CONFIRMATION": "true"}):
+            run = self.store.start(doc, request, self.settings)
+            pending = run["state"]["pending"]
+            self.assertEqual(pending["op"], "AgentApproveTool")
+            denied = self.store.resume(run["id"], pending["step"], "deny")
+            self.assertIn("Cancelled by user", denied["state"]["value"])
+            self.assertFalse((self.root / "new.txt").exists())
+            run = self.store.start(doc, request, self.settings)
+            pending = run["state"]["pending"]
+            self.assertEqual(self.store.cancel(run["id"])["state"]["status"], "cancelled")
+            with self.assertRaises(ValueError):
+                self.store.resume(run["id"], pending["step"], "allow")
+            self.assertFalse((self.root / "new.txt").exists())
+            run = self.store.start(doc, request, self.settings)
+            allowed = self.store.resume(run["id"], run["state"]["pending"]["step"], "allow")
+            self.assertEqual(allowed["state"]["status"], "done")
+            self.assertEqual((self.root / "new.txt").read_text(encoding="utf-8"), "ok")
+
+    def test_named_original_tools_reuse_registry_and_approval(self):
+        groups = {group["group"]: group["tools"] for group in self.workspace.tool_library()}
+        self.assertEqual([tool["name"] for tool in groups["組み込み"]], default_tools().names())
+        self.assertIn("get_datetime", {tool["name"] for tool in groups["同梱 Skill"]})
+        doc = chat_graph()
+        doc["agent"].update(profile="default", profile_tools=True)
+        all_specs = {tool["name"]: tool for tool in groups["組み込み"]}
+
+        def run_tool(name, arguments, expected):
+            addition = tool_nodes(doc["graphs"], name)
+            self.assertEqual(len(addition["graphs"]), 1)
+            doc["graphs"].update(addition["graphs"])
+            self.assertEqual(tool_nodes(doc["graphs"], name), {"main": addition["main"], "graphs": {}})
+            run = self.store.start(dict(doc, main=addition["main"]), arguments, self.settings)
+            if all_specs[name]["confirmation"]:
+                pending = run["state"]["pending"]
+                self.assertEqual(pending["op"], "AgentApproveTool")
+                self.assertEqual(pending["input"]["calls"][0]["name"], name)
+                run = self.store.resume(run["id"], pending["step"], "allow")
+            self.assertEqual(run["state"]["status"], "done")
+            self.assertIn(expected, run["state"]["value"])
+
+        class TextEndpoint(BaseHTTPRequestHandler):
+            def do_GET(self):
+                raw = b"local tool fixture"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TextEndpoint)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        with patch.dict(os.environ, {"LITTLE_AGENT_REQUIRE_CONFIRMATION": "true"}):
+            run_tool("list_dir", {"path": "."}, "メモ.md")
+            run_tool("write_file", {"path": "direct.txt", "content": "first"}, "Wrote direct.txt")
+            run_tool("append_to_file", {"path": "direct.txt", "content": " second"}, "Appended to direct.txt")
+            run_tool("read_file", {"path": "direct.txt"}, "first second")
+            run_tool("search_files", {"path": ".", "query": "first second"}, "direct.txt:1: first second")
+            run_tool("move_file", {"source": "direct.txt", "destination": "moved.txt"}, "Moved direct.txt -> moved.txt")
+            run_tool("delete_file", {"path": "moved.txt"}, "Deleted moved.txt")
+            run_tool("fetch_url", {"url": f"http://127.0.0.1:{server.server_port}/"}, "local tool fixture")
+            if which("powershell"):
+                run_tool("run_powershell", {"command": "Write-Output tool-ok"}, "tool-ok")
+        self.assertFalse((self.root / "moved.txt").exists())
+
+    def test_conversation_commands_keep_usage_and_clear_history(self):
+        doc = chat_graph()
+        doc["agent"]["commands"] = True
+        doc["graphs"]["chat"]["view"] = TURN_VIEW
+        settings = dict(self.settings, project=2)
+
+        def send(message, parent=None):
+            turn, conversation = conversation_input(doc, {"message": message, "parent": parent}, settings, self.store.get)
+            return self.store.start(doc, turn, dict(settings, conversation=conversation))
+
+        listing = send("list workspace")
+        usage = send("/usage", listing["id"])
+        self.assertIn("Conversation usage", usage["state"]["value"])
+        self.assertGreater(run_conversation(usage)["usage"]["total_tokens"], 0)
+        cleared = send("/clear", usage["id"])
+        self.assertTrue(run_conversation(cleared)["control"]["clear"])
+        fresh = send("list workspace", cleared["id"])
+        self.assertEqual(fresh["input"]["history"], [])
+
+    def test_published_graphs_and_connected_mcp_tool(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), App)
+        server.workspace, server.store = self.workspace, self.store
+        server.publications, server.publication_lock = {}, threading.Lock()
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        def publish(protocol, doc=None):
+            request = Request(base + "/api/publish", json.dumps({"protocol": protocol, "doc": doc, "model": "demo"}).encode(),
+                              {"Content-Type": "application/json"})
+            with urlopen(request, timeout=5) as response:
+                return json.load(response)["published"]
+
+        with patch.dict(os.environ, {"LITTLE_AGENT_A2A_TOKEN": "", "LITTLE_AGENT_MCP_TOKEN": ""}):
+            self.assertEqual(publish("a2a", chat_graph())["a2a"], base + "/a2a")
+            peer = A2AClient.connect(base, timeout=5)
+            task = peer.run_task("list workspace", timeout=5)
+            self.assertEqual(task["status"]["state"], "completed")
+            self.assertIn("メモ.md", task["artifacts"][0]["parts"][0]["text"])
+            self.assertEqual(publish("mcp", chat_graph())["mcp"], base + "/mcp")
+            client = McpClient(HttpTransport(base + "/mcp"), "test", 5)
+            client.connect()
+            try:
+                name = client.list_tools()[0]["name"]
+                result = client.call_tool(name, {"instruction": "list workspace"})
+                self.assertIn("メモ.md", result["content"][0]["text"])
+            finally:
+                client.close()
+
+            (self.root / "mcp.json").write_text(json.dumps({"mcpServers": {"test": {"url": base + "/mcp"}}}), encoding="utf-8")
+            doc = dict(chat_graph(), main="call_tool")
+            doc["agent"].update(profile="default", profile_tools=True, mcp_servers=["test"])
+            env = {"LITTLE_AGENT_GLOBAL_MCP_CONFIG": str(self.root / "missing.json"),
+                   "LITTLE_AGENT_MCP_CONFIG": "mcp.json", "LITTLE_AGENT_REQUIRE_CONFIRMATION": "true"}
+            with patch.dict(os.environ, env):
+                try:
+                    call = {"name": f"mcp__test__{name}", "arguments": {"instruction": "list workspace"}}
+                    run = self.store.start(doc, call, dict(self.settings, chat_model="local"))
+                    self.assertEqual(run["state"]["pending"]["op"], "AgentApproveTool")
+                    done = self.store.resume(run["id"], run["state"]["pending"]["step"], "allow")
+                    self.assertIn("メモ.md", done["state"]["value"])
+                finally:
+                    shutdown_shared()
+            self.assertNotIn("mcp", publish("mcp"))
+            self.assertNotIn("a2a", publish("a2a"))
 
     def test_local_llm_calls_little_agent_tool(self):
         requests = []

@@ -71,6 +71,9 @@ def build_service(
     token: str | None = None,
     auto_approve: bool = False,
     allow_any_path: bool = False,
+    graph=None,
+    model_client=None,
+    endpoint=None,
 ) -> A2AService:
     """Build the served A2A service for a profile.
 
@@ -93,12 +96,18 @@ def build_service(
         # workspace and paths this task was granted, and no persistent memory.
         task_config = grant.apply(config)
         task_config.workspace.mkdir(parents=True, exist_ok=True)
-        return build_agent(task_config, profile, confirm, stop, depth=depth)
+        capabilities = graph.capabilities() if graph is not None else {}
+        agent = build_agent(task_config, profile, confirm, stop, depth=depth, llm=model_client, **capabilities)
+        if graph is None:
+            return agent
+        from little_agent.graph import GraphAgent
+
+        return GraphAgent(agent, graph)
 
     card = agent_card(
         name=f"little-agent/{profile.name}",
         description=description,
-        url=f"http://{host}:{port}/",
+        url=endpoint or f"http://{host}:{port}/",
         version=VERSION,
         skills=_card_skills(profile),
         requires_auth=bool(token),
@@ -115,6 +124,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     """Define the serve-a2a options (shared with the ``little-agent`` CLI)."""
 
     parser.add_argument("--agent", help="Agent profile to serve (default: the whole library).")
+    parser.add_argument("--graph", type=Path, help="Run a graph exported from Harness Studio.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
     parser.add_argument(
         "--port", type=int, default=DEFAULT_PORT, help=f"Port (default: {DEFAULT_PORT})."
@@ -156,9 +166,14 @@ def run(args: argparse.Namespace) -> None:
     """Serve until interrupted, using the options defined by :func:`add_arguments`."""
 
     config = AgentConfig.from_env()
+    graph = None
+    if getattr(args, "graph", None):
+        from little_agent.graph import ChatGraph
+
+        graph = ChatGraph.load(args.graph)
     config = with_cli_paths(config, args.readable_path, args.writable_path)
     config.workspace.mkdir(parents=True, exist_ok=True)
-    profile = agents.resolve_active(config, args.agent)
+    profile = agents.resolve_active(config, args.agent or (graph.options["profile"] if graph else None))
     token = os.getenv("LITTLE_AGENT_A2A_TOKEN") or None
     auto_approve = args.auto_approve or _env_flag("LITTLE_AGENT_A2A_AUTO_APPROVE")
     allow_any_path = args.allow_any_path or _env_flag("LITTLE_AGENT_A2A_ALLOW_ANY_PATH")
@@ -171,6 +186,7 @@ def run(args: argparse.Namespace) -> None:
         token=token,
         auto_approve=auto_approve,
         allow_any_path=allow_any_path,
+        graph=graph,
     )
     httpd = serve(service, args.host, args.port)
     print(f"A2A agent '{service.card['name']}' on http://{args.host}:{args.port}/")
@@ -212,7 +228,6 @@ def run(args: argparse.Namespace) -> None:
     except KeyboardInterrupt:
         print()
     finally:
-        httpd.shutdown()
         httpd.server_close()
 
 

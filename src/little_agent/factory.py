@@ -29,6 +29,9 @@ def build_agent(
     depth: int = 0,
     memory: MemoryStore | None = None,
     mcp: "McpView | None" = None,
+    llm=None,
+    skill_names=None,
+    mcp_servers=None,
 ) -> Agent:
     """Construct an Agent for a profile (use agents.default_profile for the library).
 
@@ -60,13 +63,17 @@ def build_agent(
             else config.require_confirmation
         ),
     )
-    skills = SkillLoader(
-        [root.resolve() for root in profile.skill_roots()], names=profile.skill_names()
-    )
-    if mcp is None and config.mcp_config_paths:
+    names = profile.skill_names()
+    if skill_names is not None:
+        names = set(skill_names) if names is None else names.intersection(skill_names)
+    skills = SkillLoader([root.resolve() for root in profile.skill_roots()], names=names)
+    selected = profile.mcp_selection()
+    if mcp_servers is not None:
+        selected = list(mcp_servers) if selected is None else [name for name in selected if name in mcp_servers]
+    if mcp is None and config.mcp_config_paths and selected != []:
         from little_agent.mcp.manager import shared_manager
 
-        mcp = shared_manager(config).view(profile.mcp_selection())
+        mcp = shared_manager(config).view(selected)
     agent = Agent(
         config=effective,
         skills=skills,
@@ -75,6 +82,7 @@ def build_agent(
         core_tools=profile.core_tools_set(),
         memory=memory or NullMemoryStore(),
         mcp=mcp,
+        llm=llm,
     )
 
     if depth < config.max_delegation_depth:

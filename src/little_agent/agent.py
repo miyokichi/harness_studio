@@ -105,6 +105,7 @@ class Agent:
         self._mcp_tool_names: list[str] = []
         self._register_mcp_tools()
         self.llm = llm or self._default_llm(config)
+        self.last_usage = {}
         self.confirm = confirm or (lambda _name, _args: True)
         self.stop = stop or StopController(config.stop_hotkey)
         self.logger = RunLogger(config.log_dir or (config.workspace / "logs")) if config.enable_logging else None
@@ -139,7 +140,7 @@ class Agent:
         return self._structured_result(final, output_schema)
 
     def prepare_messages(self, instruction, context=None, output_schema=None, history=None, *,
-                         tool_names: set[str] | None = None) -> list[Message]:
+                         tool_names: set[str] | None = None, skill_prompts=None, memory_sections=None) -> list[Message]:
         """Build the initial conversation for either execution frontend."""
         if self.mcp is not None and self.mcp.refresh():
             self._register_mcp_tools()
@@ -147,9 +148,10 @@ class Agent:
         if self.logger:
             self.logger.log_conversation("user_message", content=prompt)
 
-        selected_skills = self.skills.select_for_text(prompt)
-        messages = [self._system_prompt(selected_skills, output_schema, conversational=bool(history),
-                                        tool_names=tool_names)]
+        if skill_prompts is None:
+            skill_prompts = [skill.as_prompt() for skill in self.skills.select_for_text(prompt)]
+        messages = [self._system_prompt(skill_prompts, output_schema, conversational=bool(history),
+                                        tool_names=tool_names, memory_sections=memory_sections)]
         # A system message inside the caller's history would fight the one above.
         messages.extend(
             message for message in (history or ()) if message.role != "system"
@@ -162,9 +164,10 @@ class Agent:
         response = self.llm.complete(self.config.model, messages, tools)
         calls = self._normalize_tool_calls(response.get("tool_calls", []))
         content = response.get("content", "").strip()
+        self.last_usage = self._usage(response, messages, content, calls)
         if self.logger:
             self.logger.log_conversation("assistant_message", content=content, tool_calls=calls, step=step)
-            self.logger.log_usage("llm_usage", self._usage(response, messages, content, calls),
+            self.logger.log_usage("llm_usage", self.last_usage,
                                   model=self.config.model, step=step)
         return Message(role="assistant", content=content, tool_calls=calls)
 
@@ -259,13 +262,14 @@ class Agent:
 
     def _system_prompt(
         self,
-        selected_skills: list[Any],
+        skill_prompts: list[str],
         output_schema: dict[str, Any] | None = None,
         conversational: bool = False,
         tool_names: set[str] | None = None,
+        memory_sections=None,
     ) -> Message:
         tools = self.tools if tool_names is None else self.tools.restricted_to(tool_names)
-        skill_text = "\n\n".join(skill.as_prompt() for skill in selected_skills) or "(no matching skills)"
+        skill_text = "\n\n".join(skill_prompts) or "(no matching skills)"
         opening = (
             "You are Little Agent. You are in a conversation: earlier turns are above, "
             "so resolve references against them."
@@ -284,7 +288,7 @@ class Agent:
             f"Relevant skills:\n{skill_text}"
         )
         # Empty for the null store, so this whole block vanishes without memory.
-        for heading, body in self.memory.sections():
+        for heading, body in self.memory.sections() if memory_sections is None else memory_sections:
             content += f"\n\n## {heading}\n{body}"
         for heading, body in self.mcp.sections() if self.mcp is not None else ():
             content += f"\n\n## {heading}\n{body}"
@@ -376,15 +380,15 @@ class Agent:
     ) -> dict[str, object]:
         usage = response.get("usage") or {}
         if isinstance(usage, dict) and usage:
-            prompt_tokens = int(usage.get("prompt_tokens") or 0)
-            completion_tokens = int(usage.get("completion_tokens") or 0)
-            total_tokens = int(usage.get("total_tokens") or prompt_tokens + completion_tokens)
-            return {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-                "estimated": False,
-            }
+            try:
+                prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                completion_tokens = int(usage.get("completion_tokens") or 0)
+                total_tokens = int(usage.get("total_tokens") or prompt_tokens + completion_tokens)
+            except (TypeError, ValueError, OverflowError):
+                pass
+            else:
+                return {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens, "estimated": False}
 
         prompt_text = "\n".join(text_content(message.content) for message in messages)
         completion_text = content + "\n" + "\n".join(call["name"] for call in tool_calls)

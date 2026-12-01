@@ -110,7 +110,7 @@ class TaskStore:
     ) -> None:
         with self._lock:
             task = self._tasks.get(task_id)
-            if task is None:
+            if task is None or (task["status"]["state"] == TASK_CANCELED and state != TASK_CANCELED):
                 return
             status: dict[str, Any] = {"state": state, "timestamp": now_iso()}
             if message_text:
@@ -141,6 +141,16 @@ class TaskStore:
         result = self.get(task_id)
         assert result is not None
         return result
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            pending = [task_id for task_id, task in self._tasks.items()
+                       if task["status"]["state"] not in TERMINAL_STATES]
+        for task_id in pending:
+            try:
+                self.cancel(task_id)
+            except A2AError:
+                pass  # The task finished after the snapshot.
 
 
 class A2AService:
@@ -307,6 +317,9 @@ class A2AService:
             return True
         expected = f"Bearer {self._token}"
         return header is not None and header.strip() == expected
+
+    def close(self) -> None:
+        self.tasks.cancel_all()
 
 
 class _CancelFlag:

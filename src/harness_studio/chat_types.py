@@ -1,27 +1,52 @@
 STUDIO_TOOLS = ("list_dir", "read_file")
 CHAT_EFFECTS = {"ReadAttachment": ("Turn", "AttachedTurn"),
+                "AgentSkills": ("AttachedTurn", "AttachedTurn"),
+                "AgentRecall": ("AttachedTurn", "AttachedTurn"),
                 "AgentPrepare": ("AttachedTurn", "AgentStart"),
                 "AgentModel": ("AgentState", "AgentReply"),
-                "AgentTool": ("ToolQueue", "AfterTool")}
+                "AgentToolGate": ("ToolQueue", "ToolGate"),
+                "AgentApproveTool": ("ToolQueue", "ToolApproval"),
+                "AgentTool": ("ToolQueue", "AfterTool"),
+                "AgentSkipTool": ("ToolQueue", "AfterTool"),
+                "AgentValidate": ("Text", "Text"),
+                "AgentRemember": ("AttachedTurn*Text", "Text"),
+                "AgentToolCatalog": ("Text", "Text"),
+                "AgentMcpResources": ("Text", "Text"),
+                "AgentCommand": ("Turn", "CommandReply")}
+
+
+def names_option(options, key, default=None):
+    names = options.get(key, default)
+    if names is None:
+        return None
+    if not isinstance(names, list) or any(not isinstance(name, str) or not name.strip() for name in names):
+        raise ValueError(f"{key} は名前の一覧で指定してください")
+    return list(dict.fromkeys(name.strip() for name in names))
 
 
 def agent_options(options):
     if not isinstance(options, dict):
         raise ValueError("little-agent の設定が不正です")
     prompt = options.get("instructions", "")
-    tools = options.get("tools", list(STUDIO_TOOLS))
-    cli_tools = options.get("cli_tools", [])
     limit = options.get("max_steps", 5)
+    profile = options.get("profile", "")
+    schema = options.get("output_schema")
     if not isinstance(prompt, str):
         raise ValueError("追加の指示はテキストで指定してください")
-    if not isinstance(tools, list) or any(t not in STUDIO_TOOLS for t in tools):
-        raise ValueError("使用できるツールは list_dir と read_file です")
-    if not isinstance(cli_tools, list) or any(not isinstance(t, str) or not t.strip() for t in cli_tools):
-        raise ValueError("CLI の追加ツールは名前の一覧で指定してください")
     if type(limit) is not int or not 1 <= limit <= 32:
         raise ValueError("モデル呼び出しの上限は1〜32の整数で指定してください")
-    return {"instructions": prompt, "tools": list(dict.fromkeys(tools)),
-            "cli_tools": list(dict.fromkeys(t.strip() for t in cli_tools)), "max_steps": limit}
+    if not isinstance(profile, str):
+        raise ValueError("プロファイル名を指定してください")
+    if schema is not None and not isinstance(schema, dict):
+        raise ValueError("出力スキーマは JSON オブジェクトで指定してください")
+    flags = {key: options.get(key, False) for key in ("profile_tools", "memory", "commands")}
+    if any(type(value) is not bool for value in flags.values()):
+        raise ValueError("エージェント機能の有効・無効を指定してください")
+    return {"instructions": prompt, "max_steps": limit, "profile": profile.strip(),
+            "tools": names_option(options, "tools", list(STUDIO_TOOLS)) or [],
+            "cli_tools": names_option(options, "cli_tools", []) or [],
+            "skills": names_option(options, "skills"), "mcp_servers": names_option(options, "mcp_servers"),
+            "output_schema": schema, **flags}
 
 
 def agent_state(value):
@@ -42,6 +67,22 @@ def tool_queue(value):
             and all(isinstance(c, dict) and isinstance(c.get("id"), str)
                     and isinstance(c.get("name"), str) and isinstance(c.get("arguments"), dict)
                     for c in value["calls"]))
+
+
+def tool_request(value):
+    return (isinstance(value, dict) and isinstance(value.get("name"), str) and bool(value["name"].strip())
+            and isinstance(value.get("arguments"), dict))
+
+
+def start_tool(value):
+    call = {"id": "direct", "name": value["name"], "arguments": value["arguments"]}
+    return {"step": 0, "calls": [call], "messages": [
+        {"role": "user", "content": "グラフからのツール呼び出し"},
+        {"role": "assistant", "content": "", "tool_calls": [call]}]}
+
+
+def tool_output(state):
+    return next((message["content"] for message in reversed(state["messages"]) if message["role"] == "tool"), "")
 
 
 def chat_input(value):
