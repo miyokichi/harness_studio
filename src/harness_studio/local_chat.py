@@ -56,7 +56,7 @@ class Workspace:
 
         from .agent_runtime import agent_command, custom_command, studio_agent, studio_config
 
-        config = studio_config(self.root)
+        config = studio_config(self.root, settings.get("_model_connection"))
         if op == "AgentCustomCommand":
             return custom_command(config, value)
         if op in ("ReadAttachment", "ReadFileText"):
@@ -82,9 +82,9 @@ class Workspace:
                 call = value if op == "AgentBuiltinCommand" else None
                 return agent_command(agent, profile, call["turn"] if call else value, options, usage, call=call)
             if op == "LittleAgent":
-                if mode == "demo" and value.get("file"):
+                if mode == "demo" and value.get("file") and not options.get("prompt"):
                     return value["attachment"]
-                instruction, context, history = turn_prompt(value, mode == "demo")
+                instruction, context, history = turn_prompt(value, mode == "demo", options.get("prompt", ""))
                 result = agent.run(instruction, context=context, history=history)
                 if result.text.startswith("LLM request failed:"):
                     raise ValueError(result.text)

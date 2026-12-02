@@ -32,7 +32,7 @@ def agent_graph(tool_graph, *, components=True):
                     "model": [260, 185], "reply": [508, 185], "tool": [750, 185],
                     "after": [750, 345], "validate": [508, 345], "end": [990, 24]}.items():
         flow["nodes"][key]["xy"] = xy
-    return flow
+    return dict(flow, agent_body=True)
 
 
 def tool_graph():
@@ -328,6 +328,11 @@ def open_chat_graph(doc):
         agent["nodes"]["prompt"] = agent_graph("agent_tool")["nodes"]["prompt"]
         agent["entry"] = "prompt"
     doc["agent"] = agent_options(doc.get("agent", {}))
+    for flow in graphs.values():
+        if flow["in"] in ("Turn", "AttachedTurn") and any(
+            n["op"] == "Perform" and n.get("ref") == "AgentPrepare" for n in flow["nodes"].values()
+        ):
+            flow.setdefault("agent_body", True)
     simplify_chat(graphs)
     install_ai_agent(graphs)
     return doc

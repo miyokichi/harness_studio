@@ -11,9 +11,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from harness_studio.adapters import dispatch
-from harness_studio.domain import SAMPLE, SKILL, fits
+from harness_studio.components import COMPONENTS
+from harness_studio.domain import OPS, SAMPLE, SKILL, fits
 from harness_studio.examples import component, example, graph, model_policies, node, upgrade_layout_graphs
 from harness_studio.kernel import Error
+from harness_studio.python_nodes import compile_script, editable_script, run_script
 from harness_studio.store import Store, KERNEL
 
 
@@ -72,6 +74,80 @@ class StudioTests(unittest.TestCase):
         doc["graphs"]["text"]["nodes"]["hit"]["python"] = "def run(value)\n"
         with self.assertRaisesRegex(Error, "text/hit: 1行目"):
             KERNEL.validate(doc)
+
+    def test_editable_registration_scripts_run_with_current_parameters(self):
+        for _, _, function in OPS.values():
+            compile_script(editable_script(function))
+        for item in COMPONENTS.values():
+            compile_script(editable_script(item.run, component=True, branching="next" not in item.outputs))
+        self.assertEqual(run_script(editable_script(OPS["route"][2]), [SAMPLE, "Split"])["value"]["tag"], "split")
+
+        prompt = component("PromptTemplate", settings={"system": "カードの設定"}, next="end")
+        prompt["parameter_bindings"] = {"template": ["template"]}
+        script = editable_script(COMPONENTS["PromptTemplate"].run, component=True)
+        prompt["python"] = script.replace("text = format_text(", 'text = "編集後 " + format_text(')
+        flow = graph("JSON", "Message", prompt=prompt, end=node("Return"))
+        doc = {"main": "main", "graphs": {"main": flow}}
+        result = self.store.start(doc, {"template": "接続 {name}", "name": "Aya"}, {})["state"]
+        self.assertEqual(result["status"], "done", result.get("error"))
+        self.assertEqual((result["value"]["text"], result["value"]["system"]), ("編集後 接続 Aya", "カードの設定"))
+        branch = editable_script(COMPONENTS["IfElse"].run, component=True, branching=True)
+        settings = {"input_type": "Text", "match": "本文"}
+        answer = run_script(branch, "本文", component={"component": "IfElse", "settings": settings})
+        self.assertEqual(answer["value"], {"port": "true_result", "value": "本文"})
+
+    def test_component_reads_connected_parameters_and_restores_manual_values(self):
+        prompt = dict(component("PromptTemplate", settings={"template": "手入力 {name}", "system": "manual"},
+                                next="end"),
+                      parameter_bindings={"template": ["options", "prompt"], "system": ["options", "system"]})
+        flow = graph("JSON", "Message", previous=component("DataOperations", settings={"keys": ["options", "name"]},
+                                                        next="prompt"),
+                     prompt=prompt, end=node("Return"))
+        doc = {"main": "main", "graphs": {"main": flow}}
+        value = {"name": "Aya", "options": {"prompt": "接続 {name}", "system": {"text": "from upstream"}}}
+        run = self.store.start(doc, value, {})
+        self.assertEqual(run["state"]["value"]["text"], "接続 Aya")
+        self.assertEqual(run["state"]["value"]["system"], "from upstream")
+        self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
+
+        broken = self.store.start(doc, {"name": "Aya", "options": {}}, {})
+        self.assertIn("options.prompt", broken["state"]["error"])
+        del prompt["parameter_bindings"]
+        self.assertEqual(self.store.start(doc, value, {})["state"]["value"]["text"], "手入力 Aya")
+
+    def test_text_cards_use_manual_or_connected_text(self):
+        entry = component("TextInput", next="output")
+        output = component("TextOutput", next="end")
+        flow = graph("Text", "Text", entry=entry, output=output, end=node("Return"))
+        doc = {"main": "main", "graphs": {"main": flow}}
+
+        self.assertEqual(self.store.start(doc, "渡された値", {})["state"]["value"], "渡された値")
+        entry["settings"]["text"] = "カードの入力\n2行目"
+        self.assertEqual(self.store.start(doc, "", {})["state"]["value"], "カードの入力\n2行目")
+        output["settings"]["text"] = "カードの出力"
+        self.assertEqual(self.store.start(doc, "", {})["state"]["value"], "カードの出力")
+        output["parameter_bindings"] = {"text": []}
+        self.assertEqual(self.store.start(doc, "", {})["state"]["value"], "カードの入力\n2行目")
+
+    def test_chat_output_accepts_plain_text_and_message_outputs(self):
+        output = component("ChatOutput", settings={"output_type": "Text"}, next="end")
+        flow = graph("Text", "Text", output=output, end=node("Return"))
+        doc = {"main": "main", "graphs": {"main": flow}}
+        self.assertEqual(self.store.start(doc, "本文", {})["state"]["value"], "本文")
+
+        for upstream_type in ("Text", "Message"):
+            flow["entry"] = "previous"
+            flow["nodes"]["previous"] = component(
+                "TypeConvert", settings={"input_type": "Text", "output_type": upstream_type}, next="output"
+            )
+            self.assertEqual(self.store.start(doc, "本文", {})["state"]["value"], "本文")
+
+        output["settings"] = {}
+        flow["out"] = "Message"
+        self.assertEqual(self.store.start(doc, "本文", {})["state"]["value"], {"text": "本文", "role": "assistant"})
+        flow["nodes"]["previous"]["settings"]["output_type"] = "Text"
+        output["python"] = "def run(value):\n    return continue_with(value + '!')\n"
+        self.assertEqual(self.store.start(doc, "本文", {})["state"]["value"], {"text": "本文!", "role": "assistant"})
 
     def test_python_can_continue_to_a_durable_human_request(self):
         human = self.doc["graphs"]["ask_policy"]["nodes"]["n0"]

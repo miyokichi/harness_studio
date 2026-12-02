@@ -52,6 +52,30 @@ def at(value, path):
     return value
 
 
+def parameter_paths(node, allowed):
+    paths = node.get("parameter_bindings", {})
+    if not isinstance(paths, dict) or paths.keys() - set(allowed):
+        raise ValueError("接続できないパラメータが指定されています")
+    for key, path in paths.items():
+        if not isinstance(path, list) or any(type(part) not in (str, int) for part in path):
+            raise ValueError(f"{key}: 受け取るフィールドの指定が不正です")
+    return paths
+
+
+def read_bound_parameters(paths, argument, text_parameters):
+    values = {}
+    for key, path in paths.items():
+        value = argument
+        try:
+            for part in path:
+                value = value[int(part) if isinstance(value, list) else part]
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            name = ".".join(map(str, path))
+            raise ValueError(f"{key}: 前のノードから「{name}」を受け取れません") from exc
+        values[key] = value["text"] if key in text_parameters and is_message(value) else value
+    return values
+
+
 def template_parts(template):
     parts = list(Formatter().parse(template))
     if any(spec or conversion for _, _, spec, conversion in parts):
@@ -220,8 +244,10 @@ def component(label, input_type, output, run, /, *, choices=None, **defaults):
 
 DATA_TYPES = ["Text", "Message", "JSON", "Table"]
 COMPONENTS = {
-    "TextInput": component("Text Input · テキスト入力", "Text", "Message", lambda v, s: {"text": v}),
-    "TextOutput": component("Text Output · テキスト出力", "Message", "Text", lambda v, s: v["text"]),
+    "TextInput": component("Text Input · テキスト入力", "Text", "Message",
+                           lambda v, s: {"text": v if s["text"] is None else s["text"]}, text=None),
+    "TextOutput": component("Text Output · テキスト出力", "Message", "Text",
+                            lambda v, s: v["text"] if s["text"] is None else s["text"], text=None),
     "ChatInput": component("Chat Input · 会話入力", "Turn", "$output_type", chat_input, output_type="Message",
                            choices={"output_type": ["Message", "Turn"]}),
     "ChatOutput": component("Chat Output · 会話出力", "$input_type", "$output_type", chat_output,
@@ -259,22 +285,39 @@ COMPONENTS = {
 }
 
 
+STATIC_PARAMETERS = {"input_type", "output_type", "ports", "target"}
+_NO_ARGUMENT = object()
+
+
 def catalog():
     return {key: {"label": item.label, "input": item.input, "outputs": item.outputs,
-                  "defaults": item.defaults, "choices": item.choices}
+                  "defaults": item.defaults, "choices": item.choices,
+                  "bindable": [name for name in item.defaults if name not in STATIC_PARAMETERS]}
             for key, item in COMPONENTS.items()}
 
 
-def resolve(node, known):
+def resolve(node, known, *, argument=_NO_ARGUMENT):
     item = COMPONENTS[node["component"]]
     options = node.get("settings", {})
     if not isinstance(options, dict) or options.keys() - item.defaults.keys():
         raise ValueError(f"{item.label}: unknown settings")
     settings = {**item.defaults, **options}
+    paths = parameter_paths(node, item.defaults.keys() - STATIC_PARAMETERS)
+    if paths:
+        if argument is _NO_ARGUMENT:
+            # Port validation needs a valid setting of the right shape before any value is available.
+            settings.update((key, item.defaults[key]) for key in paths)
+        else:
+            text_parameters = {key for key in paths if isinstance(item.defaults[key], str)
+                               or key in ("text", "true_result", "false_result")}
+            settings.update(read_bound_parameters(paths, argument, text_parameters))
     for key, value in settings.items():
         default = item.defaults[key]
         if default is not None and type(value) is not type(default):
             raise ValueError(f"{item.label}: invalid setting {key}")
+        if key == "text" and not isinstance(value, str):
+            if value is not None or (key in paths and argument is not _NO_ARGUMENT):
+                raise ValueError(f"{item.label}: text には文字列が必要です")
         if key in item.choices and value not in item.choices[key]:
             raise ValueError(f"{item.label}: invalid choice for {key}")
     if node["component"] == "PromptTemplate":

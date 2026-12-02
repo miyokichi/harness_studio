@@ -5,8 +5,8 @@ import json
 import re
 from typing import Any, Callable
 
-from .chat_types import graph_tools, valid_graph_tool
-from .components import compare_text, resolve as resolve_component
+from .chat_types import AGENT_PARAMETER_BINDINGS, agent_card_call, agent_card_options, graph_tools, valid_graph_tool
+from .components import compare_text, parameter_paths, resolve as resolve_component
 from .python_nodes import PYTHON_EFFECT, compile_script, run_script
 
 
@@ -222,9 +222,22 @@ class Kernel:
                 if g["entry"] not in nodes:
                     raise Error(f"{name}: 開始ノードを指定してください")
                 ports = {i: self.ports(n, graphs, g) for i, n in nodes.items()}
-                if not self.connects(g["in"], ports[g["entry"]][0]):
+                if not self.accepts_input(g["in"], nodes[g["entry"]], ports[g["entry"]][0]):
                     raise Error(f"{name}: 開始端子の型が違います")
                 for i, (_, outputs) in ports.items():
+                    if "parameter_bindings" in nodes[i] and nodes[i].get("ref") != "@component":
+                        allowed = AGENT_PARAMETER_BINDINGS if agent_card_call(nodes[i], g, graphs) else ()
+                        try:
+                            parameter_paths(nodes[i], allowed)
+                        except ValueError as exc:
+                            raise Error(f"{name}/{i}: {exc}") from exc
+                    if "agent_settings" in nodes[i]:
+                        if not agent_card_call(nodes[i], g, graphs):
+                            raise Error(f"{name}/{i}: エージェントカードに設定してください")
+                        try:
+                            agent_card_options(nodes[i]["agent_settings"])
+                        except ValueError as exc:
+                            raise Error(f"{name}/{i}: {exc}") from exc
                     if "python" in nodes[i]:
                         if not allow_python:
                             raise Error(f"{name}/{i}: データとして受け取った手順では Python スクリプトを実行できません")
@@ -236,7 +249,7 @@ class Kernel:
                     if set(edges) != set(outputs):
                         raise Error(f"{name}/{i}: 出力端子の配線を確認してください")
                     for label, target in edges.items():
-                        if target not in ports or not self.connects(outputs[label], ports[target][0]):
+                        if target not in ports or not self.accepts_input(outputs[label], nodes[target], ports[target][0]):
                             raise Error(f"{name}/{i}.{label}: {outputs[label]} を受ける端子が必要です")
             # Infer unhandled effects as a least fixed point over graph calls.
             required = {k: set() for k in graphs}
@@ -291,6 +304,16 @@ class Kernel:
         output, input_type = self.canonical_type(output), self.canonical_type(input_type)
         return output == input_type or input_type in self.port_bases.get(output, ())
 
+    @staticmethod
+    def accepts_text_forms(node):
+        return (node["op"] == "Apply" and node.get("ref") == "@component" and node.get("component") == "ChatOutput"
+                and not node.get("keep"))
+
+    def accepts_input(self, output, node, input_type):
+        if self.accepts_text_forms(node):
+            return self.connects(output, "Text") or self.connects(output, "Message")
+        return self.connects(output, input_type)
+
     def legacy_input(self, typ, value):
         if typ == "AttachedTurn":
             return {"attachment": "", **value}
@@ -334,7 +357,10 @@ class Kernel:
 
     def run_python(self, doc, s, workspace=None):
         node = self.current_node(doc, s["programs"], s)
-        return run_script(node["python"], s["pending"]["input"], workspace)
+        component = None
+        if node["op"] == "Apply" and node.get("ref") == "@component":
+            component = {key: node[key] for key in ("component", "settings", "parameter_bindings") if key in node}
+        return run_script(node["python"], s["pending"]["input"], workspace, component=component)
 
     def reply_python(self, doc, s, node, answer):
         graphs = s["programs"].get(s["bundle"], doc)["graphs"]
@@ -344,7 +370,9 @@ class Kernel:
         op = node["op"]
         branching = op in ("Case", "MatchText") or (bool(outputs) and "next" not in outputs)
         if answer["mode"] == "continue":
-            if not self.matches(input_type, value):
+            accepted = self.matches(input_type, value) or (
+                self.accepts_text_forms(node) and (self.matches("Text", value) or self.matches("Message", value)))
+            if not accepted:
                 raise Error(f"continue_with に {input_type} 型の値を渡してください")
             s.update(value=value, python_continued=True)
             return
@@ -417,7 +445,9 @@ class Kernel:
 
                 def run_component(argument):
                     try:
-                        return item.run(argument, settings)
+                        effective = (resolve_component(node, self.known, argument=argument)[1]
+                                     if node.get("parameter_bindings") else settings)
+                        return item.run(argument, effective)
                     except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
                         raise Error(f"{item.label}: {exc}") from exc
 

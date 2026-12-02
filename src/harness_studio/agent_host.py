@@ -20,7 +20,10 @@ class McpSession(McpAgentServer):
         super().__init__(config, profile, None, graph=graph, model_client=client)
         self.responses = {}
         self.responses_lock = Lock()
-        self.timeout = (graph.options["max_steps"] + 1) * config.llm_timeout_seconds
+        limits = [graph.options["max_steps"]]
+        limits.extend(node.get("agent_settings", {}).get("max_steps", 0)
+                      for flow in graph.doc["graphs"].values() for node in flow["nodes"].values())
+        self.timeout = (max(limits) + 1) * config.llm_timeout_seconds
 
     def _send(self, message):
         with self.responses_lock:
@@ -110,9 +113,12 @@ class McpGraphHost:
         return bool(sessions)
 
 
-def publish(workspace, protocol, doc, mode, port):
+def publish(workspace, protocol, doc, mode, port, *, connection=None):
     graph = ChatGraph(doc)
-    config = studio_config(workspace)
+    if connection is not None or any(node.get("agent_settings", {}).get("model")
+                                     for flow in doc["graphs"].values() for node in flow["nodes"].values()):
+        mode = "local"
+    config = studio_config(workspace, connection)
     profile = studio_profile(config, graph.options)
     if configured_servers(config, profile, graph.options) == []:
         config = replace(config, mcp_config_paths=())

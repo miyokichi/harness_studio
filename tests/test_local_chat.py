@@ -130,6 +130,156 @@ class ChatTests(unittest.TestCase):
         self.assertNotIn(["hidden", "n0"], run["state"]["trace"])
         self.assertEqual(self.store.replay(run["id"])["value"], "final answer")
 
+    def test_agent_card_settings_are_local_in_studio_and_exported_graphs(self):
+        doc = chat_graph()
+        doc["agent"].update(instructions="Shared instructions", tools=["list_dir"], max_steps=2)
+        doc["graphs"]["workspace_lookup"] = dict(chain("Text", "Text"), as_tool=True)
+        flow = chain("Turn", "Text", ("Apply", "little_agent"), ("Apply", "ai_agent"))
+        doc["graphs"]["workflow"] = flow
+        doc["main"] = "workflow"
+        flow["nodes"]["n0"]["agent_settings"] = {
+            "instructions": "Card instructions", "max_steps": 1, "tools": ["read_file"],
+        }
+        seen = []
+
+        def complete(model, messages, tools):
+            seen.append((messages[0].content, tools.names()))
+            if len(seen) == 1:
+                return {"tool_calls": [
+                    {"id": "read", "name": "read_file", "arguments": {"path": "メモ.md"}}
+                ]}
+            return {"content": "finished"}
+
+        def assert_scopes():
+            first, second = seen
+            self.assertIn("Card instructions", first[0])
+            self.assertNotIn("Shared instructions", first[0])
+            self.assertEqual(first[1], ["read_file"])
+            self.assertIn("Shared instructions", second[0])
+            self.assertNotIn("Card instructions", second[0])
+            self.assertEqual(second[1], ["graph_workspace_lookup", "list_dir"])
+
+        with patch("little_agent.llm.LocalRuleClient.complete", side_effect=complete):
+            run = self.store.start(doc, {"message": "test"}, self.settings)
+        self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+        self.assertEqual([event["answer"]["tag"] for event in run["state"]["events"] if event["op"] == "AgentTool"],
+                         ["limit"])
+        assert_scopes()
+        self.assertEqual(self.store.replay(run["id"])["value"], "finished")
+
+        seen.clear()
+        agent = Agent(AgentConfig("test", self.root, False, None, ""), SkillLoader([]),
+                      tools=default_tools(), llm=Mock(complete=Mock(side_effect=complete)),
+                      stop=Mock(triggered=False))
+        self.assertEqual(ChatGraph(doc).run(agent, "test").text, "finished")
+        assert_scopes()
+        flow["nodes"]["n0"]["agent_settings"]["max_steps"] = 0
+        with self.assertRaisesRegex(ValueError, r"workflow/n0"):
+            ChatGraph(doc)
+
+    def test_agent_card_can_disable_shared_output_schema(self):
+        doc = chat_graph()
+        doc["agent"]["output_schema"] = {"type": "object"}
+        doc["graphs"]["chat"]["nodes"]["agent"]["agent_settings"] = {"output_schema": None}
+        answer = {"content": "plain text"}
+
+        with patch("little_agent.llm.LocalRuleClient.complete", return_value=answer):
+            run = self.store.start(doc, {"message": "test"}, self.settings)
+        self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+        self.assertEqual(run["state"]["value"], "plain text")
+
+        agent = Agent(AgentConfig("test", self.root, False, None, ""), SkillLoader([]),
+                      tools=default_tools(), llm=Mock(complete=Mock(return_value=answer)),
+                      stop=Mock(triggered=False))
+        self.assertEqual(ChatGraph(doc).run(agent, "test").text, "plain text")
+
+    def test_agent_card_reads_its_instruction_from_the_preceding_node(self):
+        doc = chat_graph()
+        doc["agent"]["instructions"] = "shared default"
+        flow = chain("Turn", "Text", ("Apply", "little_agent"), ("Apply", "ai_agent"))
+        doc["graphs"]["workflow"] = flow
+        doc["main"] = "workflow"
+        flow["nodes"]["n1"]["parameter_bindings"] = {"instructions": []}
+        seen = []
+
+        def complete(model, messages, tools):
+            seen.append(messages[0].content)
+            return {"content": "previous response" if len(seen) == 1 else "finished"}
+
+        with patch("little_agent.llm.LocalRuleClient.complete", side_effect=complete):
+            run = self.store.start(doc, {"message": "test"}, self.settings)
+        self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+        self.assertIn("shared default", seen[0])
+        self.assertIn("previous response", seen[1])
+        self.assertNotIn("shared default", seen[1])
+        self.assertEqual(run["state"]["value"], "finished")
+
+    def test_project_model_connection_and_card_prompt_and_model(self):
+        from harness_studio.agent_runtime import studio_config, studio_model_client
+
+        requests = []
+        token = "test-project-model-key"
+
+        class ModelEndpoint(BaseHTTPRequestHandler):
+            def respond(self, payload):
+                raw = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                requests.append((self.path, self.headers.get("Authorization"), None))
+                self.respond({"data": [{"id": "selected-model"}, {"id": "another-model"}]})
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers.get("Authorization"), payload))
+                self.respond({"choices": [{"message": {"content": "finished"}}]})
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ModelEndpoint)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        connection = self.store.set_model_connection(2, url, token)
+        client = studio_model_client(studio_config(self.root, connection), "local")
+        self.assertEqual(client.list_models(), ["another-model", "selected-model"])
+        self.assertIsNone(self.store.model_connection(1))
+
+        doc = chat_graph()
+        doc["agent"]["instructions"] = "legacy system instructions"
+        node = doc["graphs"]["chat"]["nodes"]["agent"]
+        node["agent_settings"] = {"prompt": "prompt from the card", "model": "selected-model"}
+        settings = dict(self.settings, project=2)
+        run = self.store.start(doc, {"message": "original message"}, settings)
+        self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+        self.assertEqual(run["state"]["value"], "finished")
+        self.assertNotIn(token, json.dumps(self.store.get(run["id"])))
+        self.assertEqual(requests[0][:2], ("/v1/models", "Bearer " + token))
+        path, auth, body = requests[1]
+        self.assertEqual((path, auth, body["model"]), ("/v1/chat/completions", "Bearer " + token, "selected-model"))
+        self.assertNotIn("legacy system instructions", body["messages"][0]["content"])
+        self.assertEqual(body["messages"][-1], {"role": "user", "content": "prompt from the card"})
+
+        node["parameter_bindings"] = {"prompt": ["message"]}
+        self.assertEqual(self.store.start(doc, {"message": "connected prompt"}, settings)["state"]["value"], "finished")
+        self.assertEqual(requests[-1][2]["messages"][-1]["content"], "connected prompt")
+
+        workflow = chain("Turn", "Text", ("Apply", "little_agent"), ("Apply", "ai_agent"))
+        workflow["nodes"]["n0"]["agent_settings"] = {"model": "selected-model"}
+        workflow["nodes"]["n1"]["agent_settings"] = {"model": "another-model"}
+        doc["main"] = "workflow"
+        doc["graphs"]["workflow"] = workflow
+        self.assertEqual(self.store.start(doc, {"message": "two agents"}, settings)["state"]["value"], "finished")
+        self.assertEqual([request[2]["model"] for request in requests[-2:]], ["selected-model", "another-model"])
+
+        self.assertEqual(self.store.set_model_connection(2, url)["api_key"], token)
+        self.assertEqual(self.store.set_model_connection(2, url + "/other")["api_key"], "")
+
     def test_exported_graph_uses_active_profile_tools_and_confirmation(self):
         doc = chat_graph()
         doc["graphs"]["little_agent"]["nodes"]["prompt"]["settings"]["template"] = "調査対象は「{message}」です。"

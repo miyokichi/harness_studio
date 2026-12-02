@@ -164,7 +164,7 @@ class Agent:
         return messages
 
     def model_step(self, messages: list[Message], step: int, *, tool_names: set[str] | None = None,
-                   extra_tools=()) -> Message:
+                   extra_tools=(), model: str | None = None) -> Message:
         tools = self.tools if tool_names is None else self.tools.restricted_to(tool_names)
         if extra_tools:
             names = set(tools.names())
@@ -174,14 +174,15 @@ class Agent:
                 tools = tools.restricted_to(names)
             for tool in extra_tools:
                 tools.register(tool)
-        response = self.llm.complete(self.config.model, messages, tools)
+        model = model or self.config.model
+        response = self.llm.complete(model, messages, tools)
         calls = self._normalize_tool_calls(response.get("tool_calls", []))
         content = response.get("content", "").strip()
         self.last_usage = self._usage(response, messages, content, calls)
         if self.logger:
             self.logger.log_conversation("assistant_message", content=content, tool_calls=calls, step=step)
             self.logger.log_usage("llm_usage", self.last_usage,
-                                  model=self.config.model, step=step)
+                                  model=model, step=step)
         return Message(role="assistant", content=content, tool_calls=calls)
 
     def tool_step(self, call, execution=None, *, tool_names: set[str] | None = None):

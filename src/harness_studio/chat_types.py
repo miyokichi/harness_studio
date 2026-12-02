@@ -1,5 +1,7 @@
 import re
 
+from .components import parameter_paths, read_bound_parameters
+
 
 STUDIO_TOOLS = ("list_dir", "read_file")
 AGENT_SYSTEM_TEMPLATE = (
@@ -56,11 +58,72 @@ def agent_options(options):
     flags = {key: options.get(key, False) for key in ("profile_tools", "memory", "commands")}
     if any(type(value) is not bool for value in flags.values()):
         raise ValueError("エージェント機能の有効・無効を指定してください")
+    model_settings = {}
+    for name, label in (("prompt", "エージェントへの指示"), ("model", "モデルID")):
+        if name in options:
+            value = options[name]
+            if not isinstance(value, str) or (name == "model" and any(c in value for c in "\r\n")):
+                raise ValueError(f"{label}はテキストで指定してください")
+            model_settings[name] = value.strip() if name == "model" else value
     return {"instructions": prompt, "max_steps": limit, "profile": profile.strip(),
             "tools": names_option(options, "tools", list(STUDIO_TOOLS)) or [],
             "cli_tools": names_option(options, "cli_tools", []) or [],
             "skills": names_option(options, "skills"), "mcp_servers": names_option(options, "mcp_servers"),
-            "output_schema": schema, **flags}
+            "output_schema": schema, **flags, **model_settings}
+
+
+def agent_card_call(node, graph, graphs):
+    if node["op"] not in ("Apply", "Handle"):
+        return False
+    target = graphs.get(node.get("ref"), {})
+    return target.get("ai_agent") is True or (
+        target.get("agent_body") is True and graph.get("ai_agent") is not True
+    )
+
+
+def agent_card_options(overrides):
+    allowed = {"instructions", "prompt", "model", "max_steps", "tools", "output_schema"}
+    if not isinstance(overrides, dict) or overrides.keys() - allowed:
+        raise ValueError("エージェントカードの設定が不正です")
+    options = agent_options(overrides)
+    return {key: options[key] for key in overrides}
+
+
+AGENT_PARAMETER_BINDINGS = {"prompt", "instructions"}
+
+
+def active_agent_card(doc, state):
+    graphs = doc["graphs"]
+    for frame in reversed(state["stack"]):
+        # Only the authored graph may set the tool policy, including during a data-supplied plan.
+        if frame["bundle"] != "root":
+            continue
+        graph = graphs[frame["graph"]]
+        node = graph["nodes"][frame["pc"]]
+        if agent_card_call(node, graph, graphs):
+            settings = node.get("agent_settings", {})
+            paths = parameter_paths(node, AGENT_PARAMETER_BINDINGS)
+            if paths:
+                values = read_bound_parameters(paths, frame["value"], AGENT_PARAMETER_BINDINGS)
+                settings = dict(settings, **values)
+            return frame, agent_card_options(settings)
+    return None, {}
+
+
+def agent_card_effect_settings(options, overrides):
+    effective = dict(options, **overrides)
+    if "prompt" in overrides:
+        effective["instructions"] = ""
+    if "tools" in overrides:
+        effective.update(profile_tools=False, cli_tools=[])
+    return effective
+
+
+def agent_card_graph_tools(graphs, overrides):
+    tools = graph_tools(graphs)
+    if "tools" in overrides:
+        return {name: graph for name, graph in tools.items() if name in overrides["tools"]}
+    return tools
 
 
 def agent_state(value):

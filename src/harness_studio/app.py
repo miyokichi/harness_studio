@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from .chat_graph import agent_nodes, chat_graph, open_chat_graph, tool_nodes, validate_cli_graph
-from .chat_types import STUDIO_TOOLS, agent_options
+from .chat_types import AGENT_PARAMETER_BINDINGS, STUDIO_TOOLS, agent_options
 from .components import COMPONENTS, catalog, model_messages
 from .domain import CHOICES, EFFECTS, OPS, PORT_BASES, SAMPLE, SKILL, SUMS, TYPES
 from .examples import chain, example, upgrade_layout_graphs
@@ -17,7 +17,7 @@ from .execution_views import (CONVERSATION_INPUTS, CONVERSATION_OUTPUTS, TURN_VI
                               conversation_input, conversation_view, run_conversation, run_project)
 from .kernel import Error, TYPE_ALIASES
 from .local_chat import Workspace
-from .python_nodes import compile_script
+from .python_nodes import compile_script, editable_script
 from .slides import pptx_bytes
 from .store import HUMAN_EFFECTS, KERNEL, Store
 
@@ -142,6 +142,11 @@ class App(BaseHTTPRequestHandler):
             doc["agent"] = agent_options(doc["agent"])
         return doc
 
+    @staticmethod
+    def model_connection_summary(connection):
+        return {"base_url": connection["base_url"] if connection else "",
+                "has_api_key": bool(connection and connection["api_key"])}
+
     def publication(self, data):
         protocol = data["protocol"]
         if protocol not in ("a2a", "mcp"):
@@ -151,8 +156,9 @@ class App(BaseHTTPRequestHandler):
             self.server.workspace.require_agent()
             from .agent_host import publish
 
+            connection = self.server.store.model_connection(self.project_id())
             service = publish(self.server.workspace.root, protocol, data["doc"], data.get("model", "local"),
-                              self.server.server_port)
+                              self.server.server_port, connection=connection)
         with self.server.publication_lock:
             previous = self.server.publications.pop(protocol, None)
             if service is not None:
@@ -251,6 +257,8 @@ class App(BaseHTTPRequestHandler):
             return self.json({"doc": doc, "project": project,
                               "projects": self.project_titles(),
                               "agent_tools": STUDIO_TOOLS, "agent_defaults": agent_options({}),
+                              "agent_parameter_bindings": sorted(AGENT_PARAMETER_BINDINGS),
+                              "model_connection": self.model_connection_summary(store.model_connection(project)),
                               "agent_available": self.server.workspace.agent_available,
                               "workspace": str(self.server.workspace.root),
                               "sample": SAMPLES.get(doc["graphs"][doc["main"]]["in"]), "samples": SAMPLES,
@@ -310,6 +318,20 @@ class App(BaseHTTPRequestHandler):
                 result = self.export_text(data)
             elif path == "/api/agent-catalog":
                 result = self.server.workspace.catalog(data["agent"], data.get("connect", False))
+            elif path == "/api/model-connection":
+                connection = store.set_model_connection(self.project_id(), data["base_url"], data.get("api_key"))
+                result = self.model_connection_summary(connection)
+            elif path == "/api/agent-models":
+                self.server.workspace.require_agent()
+                from .agent_runtime import studio_config, studio_model_client
+
+                connection = store.model_connection(self.project_id())
+                config = studio_config(self.server.workspace.root, connection)
+                try:
+                    models = studio_model_client(config, "local").list_models()
+                except RuntimeError as exc:
+                    raise Error(str(exc)) from exc
+                result = {"models": models, "default_model": config.model}
             elif path == "/api/tool-node":
                 result = tool_nodes(data["graphs"], data["tool"])
             elif path == "/api/agent-node":
@@ -328,6 +350,15 @@ class App(BaseHTTPRequestHandler):
                 result = {"ok": True}
             elif path == "/api/node-source":
                 result = {"code": node_source(data["source"], data["target"], self.server.workspace)}
+            elif path == "/api/node-script":
+                kind, key = data["source"], data["target"]
+                if kind == "function":
+                    result = {"code": editable_script(OPS[key][2])}
+                elif kind == "component":
+                    item = COMPONENTS[key]
+                    result = {"code": editable_script(item.run, component=True, branching="next" not in item.outputs)}
+                else:
+                    raise Error("この処理には編集用の登録関数がありません")
             elif path in ("/api/save", "/api/check"):
                 doc = data["doc"]
                 KERNEL.validate(doc)

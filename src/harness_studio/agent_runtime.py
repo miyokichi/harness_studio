@@ -22,11 +22,14 @@ from .chat_types import STUDIO_TOOLS, unknown_command
 from .kernel import Error
 
 
-def studio_config(workspace):
+def studio_config(workspace, connection=None):
+    base_url = os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "http://127.0.0.1:8080/v1"
+    api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "local"
+    if connection is not None:
+        base_url, api_key = connection["base_url"], connection["api_key"]
     return replace(AgentConfig.from_env(workspace),
                    model=os.getenv("LLM_MODEL") or os.getenv("LITTLE_AGENT_MODEL") or "local-model",
-                   openai_base_url=os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "http://127.0.0.1:8080/v1",
-                   openai_api_key=os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "local",
+                   openai_base_url=base_url, openai_api_key=api_key,
                    enable_logging=os.getenv("LITTLE_AGENT_ENABLE_LOGGING", "").lower() in {"1", "true", "yes", "on"})
 
 
@@ -67,7 +70,7 @@ def studio_model_client(config, mode):
 
 def studio_agent(config, options, mode, stop=None):
     profile = studio_profile(config, options)
-    config = replace(config, max_tool_steps=options["max_steps"])
+    config = replace(config, model=options.get("model") or config.model, max_tool_steps=options["max_steps"])
     client = studio_model_client(config, mode)
     if mode == "demo":
         config = replace(config, mcp_config_paths=(), enable_logging=False)

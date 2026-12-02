@@ -8,7 +8,9 @@ from pathlib import Path
 
 from harness_studio.chat_graph import GRAPH_KERNEL, validate_cli_graph
 from harness_studio.components import model_messages
-from harness_studio.chat_types import AGENT_SYSTEM_TEMPLATE, graph_tools
+from harness_studio.chat_types import (
+    AGENT_SYSTEM_TEMPLATE, active_agent_card, agent_card_effect_settings, agent_card_graph_tools,
+)
 from harness_studio.domain import SKILL
 from harness_studio.kernel import Error
 from harness_studio.python_nodes import PYTHON_EFFECT
@@ -31,14 +33,14 @@ def read_attachment(turn, context: ToolContext):
     return dict(turn, attachment=read_file_text(turn.get("file", ""), context))
 
 
-def turn_prompt(turn, demo=False):
+def turn_prompt(turn, demo=False, prompt=""):
     file = turn.get("file")
     context = turn.get("context")
     if file:
         context = dict(context or {}, file=file, text=turn.get("attachment", ""))
     history = [Message(role=m["role"], content=m["content"]) for m in turn.get("history", [])]
     instruction = turn.get("model_prompt", turn["message"])
-    return ("list workspace" if demo else instruction), context, history
+    return (prompt or ("list workspace" if demo else instruction)), context, history
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,8 @@ class ChatEffects:
         self.agent = agent
         self.options = options
         self.instructions = options["instructions"]
+        self.prompt = options.get("prompt", "")
+        self.model_id = options.get("model") or agent.config.model
         self.tools = None if options.get("profile_tools") else set(options["tools"])
         if cli and self.tools is not None:
             self.tools.update(options["cli_tools"])
@@ -80,7 +84,7 @@ class ChatEffects:
             context = ToolContext(config.workspace, config.readable_paths, config.writable_paths)
             return read_file_text(value, context) if op == "ReadFileText" else read_attachment(value, context)
         if op == "AgentSkills":
-            instruction, context, _ = turn_prompt(value, self.demo)
+            instruction, context, _ = turn_prompt(value, self.demo, self.prompt)
             text = self.agent._compose_prompt(instruction, context)
             return dict(value, skill_prompts=[skill.as_prompt() for skill in self.agent.skills.select_for_text(text)])
         if op == "AgentRecall":
@@ -144,9 +148,9 @@ class ChatEffects:
         return RunResult(answer) if schema is None else self.agent._structured_result(answer, schema)
 
     def prepare(self, turn):
-        if self.demo and turn.get("file"):
+        if self.demo and turn.get("file") and not self.prompt:
             return {"tag": "preview", "value": turn.get("attachment", "")}
-        instruction, context, history = turn_prompt(turn, self.demo)
+        instruction, context, history = turn_prompt(turn, self.demo, self.prompt)
         messages = self.agent.prepare_messages(instruction, context, self.options.get("output_schema"), history,
                                                tool_names=self.tools, skill_prompts=turn.get("skill_prompts"),
                                                memory_sections=turn.get("memory_sections"),
@@ -162,7 +166,7 @@ class ChatEffects:
         messages = [Message(**m) for m in value["messages"]]
         extra = [GraphTool(name, f"ノード {target} にテキストを渡し、その結果を返す。")
                  for name, target in self.node_tools.items()]
-        reply = self.agent.model_step(messages, step, tool_names=self.tools, extra_tools=extra)
+        reply = self.agent.model_step(messages, step, tool_names=self.tools, extra_tools=extra, model=self.model_id)
         if not reply.tool_calls:
             return {"tag": "answer", "value": reply.content or "(no response)", "usage": self.agent.last_usage}
         state = {"step": step, "calls": reply.tool_calls, "messages": [*value["messages"], asdict(reply)]}
@@ -217,16 +221,23 @@ class ChatGraph:
         ]}
         state = GRAPH_KERNEL.initial(self.doc, turn)
         schema = self.options["output_schema"] if output_schema is None else output_schema
-        effects = ChatEffects(agent, dict(self.options, output_schema=schema), cli=True)
+        options = dict(self.options, output_schema=schema)
+        effects = ChatEffects(agent, options, cli=True)
+        scoped_effects = {}
+        last_validation = None
         agent.stop.reset()
         agent.stop.arm()
         try:
             while not agent.stop.triggered:
                 GRAPH_KERNEL.drive(self.doc, state)
                 if state["status"] == "done":
-                    if not any(event["op"] == "AgentValidate" for event in state["events"]):
-                        return effects.finish(state["value"])
-                    return RunResult(state["value"]) if schema is None else agent._structured_result(state["value"], schema)
+                    value = state["value"]
+                    if last_validation is None:
+                        return effects.finish(value)
+                    final_schema = schema
+                    if output_schema is None and last_validation[0] == value:
+                        final_schema = last_validation[1]
+                    return RunResult(value) if final_schema is None else agent._structured_result(value, final_schema)
                 pending = state["pending"]
                 if pending["op"] == PYTHON_EFFECT:
                     try:
@@ -234,10 +245,20 @@ class ChatGraph:
                     except ValueError as exc:
                         raise Error(f"Python: {exc}") from exc
                 else:
+                    frame, overrides = active_agent_card(self.doc, state)
+                    current_effects = effects
+                    if overrides:
+                        key = id(frame)
+                        if key not in scoped_effects:
+                            scoped_effects[key] = (frame, ChatEffects(
+                                agent, agent_card_effect_settings(options, overrides), cli=True))
+                        current_effects = scoped_effects[key][1]
                     if pending["op"] == "AgentModel":
                         program = state["programs"].get(state["bundle"], self.doc)
-                        effects.node_tools = graph_tools(program["graphs"])
-                    answer = effects.dispatch(pending["op"], pending["input"])
+                        current_effects.node_tools = agent_card_graph_tools(program["graphs"], overrides)
+                    answer = current_effects.dispatch(pending["op"], pending["input"])
+                    if pending["op"] == "AgentValidate":
+                        last_validation = (answer, current_effects.options["output_schema"])
                 GRAPH_KERNEL.reply(self.doc, state, answer)
             return RunResult(agent._stop_message())
         finally:

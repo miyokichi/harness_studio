@@ -54,7 +54,7 @@ class OpenAICompatibleChatClient(LLMClient):
         }
         if schemas := tools.openai_schemas():
             body.update(tools=schemas, tool_choice="auto")
-        response = self._post_json("/chat/completions", body)
+        response = self._request_json("/chat/completions", body)
         choice = response["choices"][0]["message"]
         return {
             "content": choice.get("content") or "",
@@ -62,35 +62,46 @@ class OpenAICompatibleChatClient(LLMClient):
             "usage": response.get("usage") or {},
         }
 
-    def _post_json(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
-        data = json.dumps(body).encode("utf-8")
+    def list_models(self) -> list[str]:
+        response = self._request_json("/models")
+        models = response.get("data")
+        if not isinstance(models, list):
+            raise RuntimeError("モデル一覧の形式が不正です")
+        return sorted({item["id"] for item in models if isinstance(item, dict)
+                       and isinstance(item.get("id"), str) and item["id"].strip()})
+
+    def _request_json(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(
             f"{self.base_url}{path}",
             data=data,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            method="POST",
+            headers={"Accept": "application/json"},
         )
+        if body is not None:
+            request.add_header("Content-Type", "application/json")
+        if self.api_key:
+            request.add_unredirected_header("Authorization", f"Bearer {self.api_key}")
+
+        def redact(text):
+            return text.replace(self.api_key, "[redacted]") if self.api_key else text
+
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Chat completion API returned HTTP {exc.code}: {detail}") from exc
+            raise RuntimeError(f"Model API returned HTTP {exc.code}: {redact(detail)}") from exc
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Could not reach chat completion API: {exc.reason}") from exc
+            raise RuntimeError(f"Could not reach model API: {redact(str(exc.reason))}") from exc
         except (TimeoutError, socket.timeout) as exc:
-            raise RuntimeError(f"Chat completion API timed out after {self.timeout} seconds.") from exc
+            raise RuntimeError(f"Model API timed out after {self.timeout} seconds.") from exc
 
         try:
             parsed = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Chat completion API returned invalid JSON: {raw[:500]}") from exc
+            raise RuntimeError(f"Model API returned invalid JSON: {redact(raw)[:500]}") from exc
         if not isinstance(parsed, dict):
-            raise RuntimeError("Chat completion API returned a non-object JSON response.")
+            raise RuntimeError("Model API returned a non-object JSON response.")
         return parsed
 
     @staticmethod
