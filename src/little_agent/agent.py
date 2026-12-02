@@ -163,8 +163,17 @@ class Agent:
         messages.append(Message(role="user", content=prompt))
         return messages
 
-    def model_step(self, messages: list[Message], step: int, *, tool_names: set[str] | None = None) -> Message:
+    def model_step(self, messages: list[Message], step: int, *, tool_names: set[str] | None = None,
+                   extra_tools=()) -> Message:
         tools = self.tools if tool_names is None else self.tools.restricted_to(tool_names)
+        if extra_tools:
+            names = set(tools.names())
+            if names.intersection(tool.name for tool in extra_tools):
+                raise ValueError("ノードツールと既存ツールの名前が重複しています")
+            if tools is self.tools:
+                tools = tools.restricted_to(names)
+            for tool in extra_tools:
+                tools.register(tool)
         response = self.llm.complete(self.config.model, messages, tools)
         calls = self._normalize_tool_calls(response.get("tool_calls", []))
         content = response.get("content", "").strip()

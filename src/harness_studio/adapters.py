@@ -47,6 +47,10 @@ def language_model(message, settings, *, api=None):
 
 
 def dispatch(op, value, request_id, settings):
+    if op == "LLM":
+        if settings.get("chat_model") == "local" or settings.get("model") == "local":
+            return language_model({"text": value}, dict(settings, model="local"), api="chat_completions")
+        return f"LLM デモ: {value}"
     if op == "Model":
         return language_model({"text": value, "system": DECISION_PROMPT, "use_run_skill": True},
                               settings, api="chat_completions")

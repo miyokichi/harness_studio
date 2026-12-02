@@ -85,6 +85,51 @@ class ChatTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.store.start(dict(doc, agent=invalid), {"message": "一覧"}, self.settings)
 
+    def test_text_llm_and_agent_call_selected_graphs_through_same_model_client(self):
+        doc = dict(chat_graph(), main="ai_agent")
+        doc["agent"].update(profile="default", tools=["list_dir"], skills=["sample"])
+        doc["graphs"]["selected"] = dict(chain("Text", "Text", ("Perform", "LLM")), as_tool=True)
+        doc["graphs"]["hidden"] = chain("Text", "Text", ("Perform", "LLM"))
+        library = self.root / "skills"
+        skill = library / "sample"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "# sample\n\n## When to use\nSample tasks.\n\n## Instructions\nPurpose of the sample skill.\n",
+            encoding="utf-8",
+        )
+        replies = []
+
+        def complete(model, messages, tools):
+            replies.append(tools.names())
+            if not tools.names():
+                self.assertEqual([(m.role, m.content) for m in messages], [("user", "subgraph prompt")])
+                return {"content": "subgraph result"}
+            self.assertEqual(tools.names(), ["graph_selected", "list_dir"])
+            self.assertIn("Purpose of the sample skill.", messages[0].content)
+            if messages[-1].role == "user":
+                return {"tool_calls": [
+                    {"id": "native", "name": "list_dir", "arguments": {"path": "."}},
+                    {"id": "good", "name": "graph_selected", "arguments": {"text": "subgraph prompt"}},
+                    {"id": "bad", "name": "graph_selected", "arguments": {"text": 42}},
+                    {"id": "disabled", "name": "graph_hidden", "arguments": {"text": "hidden"}},
+                ]}
+            outputs = {m.tool_call_id: m.content for m in messages if m.role == "tool"}
+            self.assertIn("メモ.md", outputs["native"])
+            self.assertEqual(outputs["good"], "subgraph result")
+            self.assertIn("文字列の text", outputs["bad"])
+            self.assertIn("Unknown tool", outputs["disabled"])
+            return {"content": "final answer"}
+
+        env = {"LITTLE_AGENT_SKILL_LIBRARY_DIR": str(library), "LITTLE_AGENT_REQUIRE_CONFIRMATION": "false"}
+        with patch.dict(os.environ, env), patch("little_agent.llm.OpenAICompatibleChatClient.complete", side_effect=complete):
+            run = self.store.start(doc, "sample task", dict(self.settings, chat_model="local"))
+        self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+        self.assertEqual(run["state"]["value"], "final answer")
+        self.assertEqual(replies, [["graph_selected", "list_dir"], [], ["graph_selected", "list_dir"]])
+        self.assertIn(["selected", "n0"], run["state"]["trace"])
+        self.assertNotIn(["hidden", "n0"], run["state"]["trace"])
+        self.assertEqual(self.store.replay(run["id"])["value"], "final answer")
+
     def test_exported_graph_uses_active_profile_tools_and_confirmation(self):
         doc = chat_graph()
         doc["graphs"]["little_agent"]["nodes"]["prompt"]["settings"]["template"] = "調査対象は「{message}」です。"

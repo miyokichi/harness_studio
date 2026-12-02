@@ -8,7 +8,7 @@ from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .chat_graph import chat_graph, open_chat_graph, tool_nodes, validate_cli_graph
+from .chat_graph import agent_nodes, chat_graph, open_chat_graph, tool_nodes, validate_cli_graph
 from .chat_types import STUDIO_TOOLS, agent_options
 from .components import COMPONENTS, catalog, model_messages
 from .domain import CHOICES, EFFECTS, OPS, PORT_BASES, SAMPLE, SKILL, SUMS, TYPES
@@ -37,10 +37,13 @@ def node_source(kind, key, workspace):
         functions = [COMPONENTS[key].run]
     elif kind == "request" and key in HUMAN_EFFECTS:
         functions = [Store.consume]
-    elif kind == "request" and key in ("Model", "LanguageModel", "Recall", "Retain", "Lean"):
+    elif kind == "request" and key == "LLM" and workspace.agent_available:
+        from little_agent.llm import OpenAICompatibleChatClient, complete_text
+        functions = [complete_text, OpenAICompatibleChatClient.complete]
+    elif kind == "request" and key in ("Model", "LLM", "LanguageModel", "Recall", "Retain", "Lean"):
         from .adapters import dispatch, language_model
         functions = [language_model, model_messages] if key == "LanguageModel" else [dispatch]
-    elif kind == "request" and key == "Judge":
+    elif kind == "request" and key in ("Judge", "CallGraphTool"):
         functions = [KERNEL.interpret.__func__]
     elif kind == "request" and key in EFFECTS:
         workspace.require_agent()
@@ -194,6 +197,8 @@ class App(BaseHTTPRequestHandler):
                 messages = event["input"]["messages"]
             elif event["op"] == "LanguageModel":
                 messages = model_messages(event["input"], run["settings"].get("skill", SKILL))
+            elif event["op"] == "LLM":
+                messages = [{"role": "user", "content": event["input"]}]
             else:
                 continue
             calls.append({"graph": event["graph"], "node": event["node"], "messages": messages})
@@ -307,6 +312,9 @@ class App(BaseHTTPRequestHandler):
                 result = self.server.workspace.catalog(data["agent"], data.get("connect", False))
             elif path == "/api/tool-node":
                 result = tool_nodes(data["graphs"], data["tool"])
+            elif path == "/api/agent-node":
+                self.server.workspace.require_agent()
+                result = agent_nodes(data["graphs"])
             elif path == "/api/projects":
                 return self.json(self.create_project(data.get("title")), 201)
             elif path == "/api/export-graph":

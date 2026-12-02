@@ -9,10 +9,9 @@ import os
 
 from little_agent.a2a.serve import build_service
 from little_agent.graph import ChatGraph
-from little_agent.llm import LocalRuleClient, OpenAICompatibleChatClient
 from little_agent.mcp.server import McpAgentServer
 
-from .agent_runtime import configured_servers, studio_config, studio_profile
+from .agent_runtime import configured_servers, studio_config, studio_model_client, studio_profile
 from .kernel import Error
 
 
@@ -119,12 +118,7 @@ def publish(workspace, protocol, doc, mode, port):
         config = replace(config, mcp_config_paths=())
     if mode == "demo":
         config = replace(config, mcp_config_paths=(), enable_logging=False)
-        client = LocalRuleClient()
-    elif mode == "local":
-        client = OpenAICompatibleChatClient(config.openai_api_key, config.openai_base_url,
-                                            timeout=config.llm_timeout_seconds)
-    else:
-        raise Error("モデル設定が不正です")
+    client = studio_model_client(config, mode)
     if protocol == "a2a":
         return build_service(config, profile, "127.0.0.1", port, token=os.getenv("LITTLE_AGENT_A2A_TOKEN"),
                              graph=graph, model_client=client, endpoint=f"http://127.0.0.1:{port}/a2a")

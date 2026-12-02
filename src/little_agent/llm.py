@@ -27,6 +27,13 @@ class LLMClient:
         raise NotImplementedError
 
 
+def complete_text(client, model, text):
+    if isinstance(client, LocalRuleClient):
+        return f"LLM デモ: {text}"
+    response = client.complete(model, [Message(role="user", content=text)], ToolRegistry())
+    return text_content(response.get("content") or "")
+
+
 class OpenAICompatibleChatClient(LLMClient):
     """Call an OpenAI-compatible Chat Completions API without the OpenAI SDK."""
 

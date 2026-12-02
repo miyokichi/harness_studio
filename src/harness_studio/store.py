@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 
 from .adapters import dispatch
-from .chat_types import agent_options
+from .chat_types import agent_options, graph_tools
 from .domain import EFFECTS, OPS, PORT_BASES, TYPES, SUMS
 from .kernel import Error, Kernel, digest
 from .python_nodes import PYTHON_EFFECT
@@ -68,7 +68,7 @@ class Store:
             r["state"].update(status="error", error=str(exc))
 
     def start(self, doc, value, settings, *, dispatch=True):
-        settings = {key: value for key, value in settings.items() if key != "_approved_tool"}
+        settings = {key: value for key, value in settings.items() if key not in ("_approved_tool", "_graph_tools")}
         if "agent" in doc:
             settings = dict(settings, agent=agent_options(doc["agent"]))
         r = {"id": uuid.uuid4().hex, "doc": doc, "revision": digest(doc), "build": BUILD,
@@ -115,6 +115,9 @@ class Store:
                 settings = r["settings"]
                 if p["op"] == "AgentTool":
                     settings = dict(settings, _approved_tool=self.approved_tool(s["events"]))
+                if p["op"] == "AgentModel":
+                    program = s["programs"].get(s["bundle"], r["doc"])
+                    settings = dict(settings, _graph_tools=graph_tools(program["graphs"]))
                 if p["op"] == PYTHON_EFFECT:
                     answer = KERNEL.run_python(r["doc"], s, settings.get("workspace"))
                 else:

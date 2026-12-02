@@ -3,16 +3,17 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from harness_studio.chat_graph import GRAPH_KERNEL, validate_cli_graph
 from harness_studio.components import model_messages
-from harness_studio.chat_types import AGENT_SYSTEM_TEMPLATE
+from harness_studio.chat_types import AGENT_SYSTEM_TEMPLATE, graph_tools
 from harness_studio.domain import SKILL
 from harness_studio.kernel import Error
 from harness_studio.python_nodes import PYTHON_EFFECT
 from little_agent.agent import Agent, RunResult, _Execution
+from little_agent.llm import complete_text
 from little_agent.messages import Message, tool_image_message
 from little_agent.tools import ReadFileTool, ToolContext
 
@@ -40,10 +41,22 @@ def turn_prompt(turn, demo=False):
     return ("list workspace" if demo else instruction), context, history
 
 
+@dataclass(frozen=True)
+class GraphTool:
+    name: str
+    description: str
+    requires_confirmation = False
+    parameters = {"type": "object", "properties": {"text": {"type": "string"}},
+                  "required": ["text"], "additionalProperties": False}
+
+    def run(self, context, **kwargs):
+        raise Error("ノードツールはグラフの配線から実行してください")
+
+
 class ChatEffects:
     """The operations exposed by chat graphs in the CLI and Studio preview."""
 
-    def __init__(self, agent: Agent, options, *, demo=False, cli=False, restore_approval=None):
+    def __init__(self, agent: Agent, options, *, demo=False, cli=False, restore_approval=None, node_tools=None):
         self.agent = agent
         self.options = options
         self.instructions = options["instructions"]
@@ -54,6 +67,7 @@ class ChatEffects:
         self.demo = demo
         self.execution = _Execution()
         self.restore_approval = restore_approval
+        self.node_tools = node_tools or {}
 
     def dispatch(self, op, value):
         if op == "AgentCommand":
@@ -73,6 +87,8 @@ class ChatEffects:
             return dict(value, memory_sections=[list(section) for section in self.agent.memory.sections()])
         if op == "AgentPrepare":
             return self.prepare(value)
+        if op == "LLM":
+            return complete_text(self.agent.llm, self.agent.config.model, value)
         if op == "LanguageModel":
             messages = [Message(**message) for message in model_messages(value, SKILL)]
             reply = self.agent.model_step(messages, 1, tool_names=set())
@@ -83,6 +99,11 @@ class ChatEffects:
             return self.tool(value)
         if op == "AgentSkipTool":
             return self.tool(value, skip=True)
+        if op == "AgentNodeResult":
+            queue, output = value
+            call = queue["calls"][0]
+            reply = Message(role="tool", content=output, tool_call_id=call["id"])
+            return self.finish_tool(queue, reply)
         if op == "AgentToolGate":
             return {"tag": "confirm" if self.needs_approval(value) else "ready", "value": value}
         if op == "AgentApproveTool":
@@ -139,14 +160,18 @@ class ChatEffects:
         if step > self.max_steps:
             raise Error("モデル呼び出しの上限に達しました")
         messages = [Message(**m) for m in value["messages"]]
-        reply = self.agent.model_step(messages, step, tool_names=self.tools)
+        extra = [GraphTool(name, f"ノード {target} にテキストを渡し、その結果を返す。")
+                 for name, target in self.node_tools.items()]
+        reply = self.agent.model_step(messages, step, tool_names=self.tools, extra_tools=extra)
         if not reply.tool_calls:
             return {"tag": "answer", "value": reply.content or "(no response)", "usage": self.agent.last_usage}
         state = {"step": step, "calls": reply.tool_calls, "messages": [*value["messages"], asdict(reply)]}
+        if self.node_tools:
+            state["graph_tools"] = list(self.node_tools)
         return {"tag": "tools", "value": state, "usage": self.agent.last_usage}
 
     def tool(self, value, skip=False):
-        call, *remaining = value["calls"]
+        call = value["calls"][0]
         if skip:
             reply = Message(role="tool", content=f"[{call['name']}]\nCancelled by user.", tool_call_id=call["id"])
             images = ()
@@ -154,10 +179,16 @@ class ChatEffects:
             if self.restore_approval is not None:
                 self.execution.approved = call == self.restore_approval
             reply, images = self.agent.tool_step(call, self.execution, tool_names=self.tools)
+        return self.finish_tool(value, reply, images)
+
+    def finish_tool(self, value, reply, images=()):
+        call, *remaining = value["calls"]
         batch_images = [*value.get("images", []), *([call["name"], uri] for uri in images)]
         state = {"step": value["step"], "messages": [*value["messages"], asdict(reply)]}
         if remaining:
             state["calls"] = remaining
+            if "graph_tools" in value:
+                state["graph_tools"] = value["graph_tools"]
             if batch_images:
                 state["images"] = batch_images
             return {"tag": "more", "value": state}
@@ -203,6 +234,9 @@ class ChatGraph:
                     except ValueError as exc:
                         raise Error(f"Python: {exc}") from exc
                 else:
+                    if pending["op"] == "AgentModel":
+                        program = state["programs"].get(state["bundle"], self.doc)
+                        effects.node_tools = graph_tools(program["graphs"])
                     answer = effects.dispatch(pending["op"], pending["input"])
                 GRAPH_KERNEL.reply(self.doc, state, answer)
             return RunResult(agent._stop_message())

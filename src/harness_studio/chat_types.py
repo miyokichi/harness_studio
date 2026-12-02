@@ -1,3 +1,6 @@
+import re
+
+
 STUDIO_TOOLS = ("list_dir", "read_file")
 AGENT_SYSTEM_TEMPLATE = (
     "{opening} Use tools when they help. Keep actions inside the configured workspace and explicitly allowed paths. "
@@ -15,6 +18,7 @@ CHAT_EFFECTS = {"ReadAttachment": ("Turn", "AttachedTurn"),
                 "AgentApproveTool": ("ToolQueue", "ToolApproval"),
                 "AgentTool": ("ToolQueue", "AfterTool"),
                 "AgentSkipTool": ("ToolQueue", "AfterTool"),
+                "AgentNodeResult": ("ToolQueue*Text", "AfterTool"),
                 "AgentValidate": ("Text", "Text"),
                 "AgentRemember": ("Turn*Text", "Text"),
                 "AgentToolCatalog": ("Text", "Text"),
@@ -93,6 +97,35 @@ def start_tool(value):
 
 def tool_output(state):
     return next((message["content"] for message in reversed(state["messages"]) if message["role"] == "tool"), "")
+
+
+def graph_tools(graphs):
+    return {f"graph_{name}": name for name, graph in graphs.items() if graph.get("as_tool") is True}
+
+
+def valid_graph_tool(name, graph):
+    return re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,57}", name) and (graph["in"], graph["out"]) == ("Text", "Text")
+
+
+def graph_call(value):
+    return (isinstance(value, dict) and isinstance(value.get("name"), str)
+            and isinstance(value.get("text"), str))
+
+
+def route_tool(queue):
+    call = queue["calls"][0]
+    if call["name"] not in queue.get("graph_tools", ()):
+        tag = "native"
+    elif set(call["arguments"]) == {"text"} and isinstance(call["arguments"]["text"], str):
+        tag = "graph"
+    else:
+        tag = "invalid"
+    return {"tag": tag, "value": queue}
+
+
+def make_graph_call(queue):
+    call = queue["calls"][0]
+    return {"name": call["name"], "text": call["arguments"]["text"]}
 
 
 def chat_input(value):

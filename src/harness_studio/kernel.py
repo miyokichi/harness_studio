@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any, Callable
 
+from .chat_types import graph_tools, valid_graph_tool
 from .components import compare_text, resolve as resolve_component
 from .python_nodes import PYTHON_EFFECT, compile_script, run_script
 
@@ -213,6 +214,8 @@ class Kernel:
             if not graphs or set(graphs) & self.ops.keys():
                 raise Error("グラフ名が不正です")
             for name, g in graphs.items():
+                if g.get("as_tool") is True and not valid_graph_tool(name, g):
+                    raise Error(f"{name}: ノードツールには Text → Text と有効なグラフIDが必要です")
                 if not self.known(g["in"]) or not self.known(g["out"]):
                     raise Error(f"{name}: 未登録の型です")
                 nodes = g["nodes"]
@@ -237,6 +240,7 @@ class Kernel:
                             raise Error(f"{name}/{i}.{label}: {outputs[label]} を受ける端子が必要です")
             # Infer unhandled effects as a least fixed point over graph calls.
             required = {k: set() for k in graphs}
+            node_tools = graph_tools(graphs)
             while True:
                 changed = False
                 for name, g in graphs.items():
@@ -244,7 +248,11 @@ class Kernel:
                     for n in g["nodes"].values():
                         op, ref = n["op"], n.get("ref")
                         if op == "Perform":
-                            found.add(ref)
+                            if ref == "CallGraphTool":
+                                for target in node_tools.values():
+                                    found |= required[target]
+                            else:
+                                found.add(ref)
                         elif op == "Apply" and ref == "@plan":
                             found.update(n.get("needs", []))
                         elif op == "Handle":
@@ -431,7 +439,13 @@ class Kernel:
                     target, bundle, scope = handler, handler_bundle, scope[:index]
                     break
             else:
-                return AwaitReply(ref, value)
+                if ref != "CallGraphTool":
+                    return AwaitReply(ref, value)
+                graphs = s["programs"].get(bundle, doc)["graphs"]
+                target = graph_tools(graphs).get(value["name"])
+                if target is None:
+                    raise Error(f"許可されていないノードツール: {value['name']}")
+                value = value["text"]
         elif op == "Handle":
             scope = scope + [[node["effect"], node["handler"], bundle]]
         else:

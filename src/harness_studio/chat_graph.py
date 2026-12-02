@@ -8,7 +8,7 @@ from .examples import chain, component, fold_cases, graph, node, same_instructio
 from .kernel import Error, Kernel
 
 
-GRAPH_KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, {*CHAT_EFFECTS, "LanguageModel"}, PORT_BASES)
+GRAPH_KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, {*CHAT_EFFECTS, "LanguageModel", "LLM"}, PORT_BASES)
 
 
 def agent_graph(tool_graph, *, components=True):
@@ -44,6 +44,61 @@ def tool_graph():
         tool=node("Perform", "AgentTool", next="end"),
         skip=node("Perform", "AgentSkipTool", next="end"),
         end=node("Return"))
+
+
+def unused_name(existing, base):
+    name, suffix = base, 2
+    while name in existing:
+        name = f"{base}_{suffix}"
+        suffix += 1
+    return name
+
+
+def add_graph_tool_routing(graphs, dispatch):
+    flow = graphs[dispatch]
+    nodes = flow["nodes"]
+    entry = flow["entry"]
+    if nodes[entry].get("ref") == "route_agent_tool":
+        return
+    call = unused_name(graphs, "call_graph_tool")
+    graphs[call] = dict(chain("ToolQueue", "Text", ("Apply", "make_graph_call"),
+                              ("Perform", "CallGraphTool")), title="ノードツールを呼ぶ")
+    end = unused_name(nodes, "node_tool_end")
+    nodes[end] = dict(node("Return"), xy=[750, 350])
+    result = unused_name(nodes, "node_result")
+    nodes[result] = dict(node("Perform", "AgentNodeResult", next=end), xy=[505, 350])
+    invoke = unused_name(nodes, "invoke_node")
+    nodes[invoke] = dict(node("Apply", call, next=result), keep=True, xy=[260, 350])
+    invalid = unused_name(nodes, "bad_node_args")
+    nodes[invalid] = dict(node("Apply", "bad_graph_args", next=result), keep=True, xy=[260, 500])
+    route = unused_name(nodes, "tool_route")
+    nodes[route] = dict(node("Apply", "route_agent_tool", native=entry, graph=invoke, invalid=invalid),
+                        branches=True, xy=[24, 350])
+    flow["entry"] = route
+
+
+def agent_nodes(graphs, conversation=None):
+    if not isinstance(graphs, dict):
+        raise Error("グラフ一覧が不正です")
+    for key, flow in graphs.items():
+        if flow.get("ai_agent") is True and (flow["in"], flow["out"]) == ("Text", "Text"):
+            return {"main": key, "graphs": {}}
+    added = {}
+    if conversation is None:
+        dispatch = unused_name(graphs, "agent_tool")
+        added[dispatch] = fold_cases(tool_graph())
+        combined = dict(graphs, **added)
+        add_graph_tool_routing(combined, dispatch)
+        added.update((key, flow) for key, flow in combined.items() if key not in graphs)
+        conversation = unused_name(combined, "little_agent")
+        flow = agent_graph(dispatch)
+        flow["in"] = "Turn"
+        flow["nodes"]["prompt"]["settings"].update(input_type="Turn", output_type="Turn", system=AGENT_SYSTEM_TEMPLATE)
+        added[conversation] = fold_cases(flow)
+    name = unused_name(graphs | added, "ai_agent")
+    added[name] = dict(chain("Text", "Text", ("Apply", "text_to_turn"), ("Apply", conversation)),
+                       title="AI エージェント", ai_agent=True)
+    return {"main": name, "graphs": added}
 
 
 def direct_tool_graph(dispatch):
@@ -139,7 +194,17 @@ def chat_graph():
         "tool_catalog": chain("Text", "Text", ("Perform", "AgentToolCatalog")),
         "mcp_resources": chain("Text", "Text", ("Perform", "AgentMcpResources"))}}
     simplify_chat(doc["graphs"])
+    install_ai_agent(doc["graphs"])
     return doc
+
+
+def install_ai_agent(graphs):
+    dispatch = graphs.get("agent_tool", {})
+    if (dispatch.get("in"), dispatch.get("out")) == ("ToolQueue", "AfterTool"):
+        add_graph_tool_routing(graphs, "agent_tool")
+    conversation = graphs.get("little_agent", {})
+    if (conversation.get("in"), conversation.get("out")) == ("Turn", "Text"):
+        graphs.update(agent_nodes(graphs, "little_agent")["graphs"])
 
 
 def simplify_chat(graphs):
@@ -264,6 +329,7 @@ def open_chat_graph(doc):
         agent["entry"] = "prompt"
     doc["agent"] = agent_options(doc.get("agent", {}))
     simplify_chat(graphs)
+    install_ai_agent(graphs)
     return doc
 
 

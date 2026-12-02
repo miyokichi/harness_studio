@@ -27,6 +27,13 @@ class Workspace:
             raise Error("チャットの実行には little_agent が必要です")
 
     def effect(self, op, value, request_id, settings):
+        if (op == "LLM" and self.agent_available
+                and (settings.get("chat_model") == "local" or settings.get("model") == "local")):
+            from little_agent.llm import complete_text
+            from .agent_runtime import studio_config, studio_model_client
+
+            config = studio_config(self.root)
+            return complete_text(studio_model_client(config, "local"), config.model, value)
         if op not in CHAT_EFFECTS and op != "LittleAgent":
             return dispatch(op, value, request_id, settings)
         if settings.get("workspace") != str(self.root):
@@ -83,7 +90,8 @@ class Workspace:
                     raise ValueError(result.text)
                 return result.text
             return ChatEffects(agent, options, demo=mode == "demo",
-                               restore_approval=settings.get("_approved_tool")).dispatch(op, value)
+                               restore_approval=settings.get("_approved_tool"),
+                               node_tools=settings.get("_graph_tools")).dispatch(op, value)
         finally:
             if stop.triggered and self.cancel_run is not None:
                 self.cancel_run(rid)

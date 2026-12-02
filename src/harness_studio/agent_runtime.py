@@ -56,18 +56,21 @@ def configured_servers(config, profile, options):
     return requested if selected is None else [name for name in requested if name in selected]
 
 
+def studio_model_client(config, mode):
+    if mode == "demo":
+        return LocalRuleClient()
+    if mode == "local":
+        return OpenAICompatibleChatClient(config.openai_api_key, config.openai_base_url,
+                                          timeout=config.llm_timeout_seconds)
+    raise Error("モデル設定が不正です")
+
+
 def studio_agent(config, options, mode, stop=None):
     profile = studio_profile(config, options)
     config = replace(config, max_tool_steps=options["max_steps"])
+    client = studio_model_client(config, mode)
     if mode == "demo":
-        client = LocalRuleClient()
         config = replace(config, mcp_config_paths=(), enable_logging=False)
-    elif mode == "local":
-        client = OpenAICompatibleChatClient(config.openai_api_key, config.openai_base_url,
-                                            timeout=config.llm_timeout_seconds)
-    else:
-        raise Error("モデル設定が不正です")
-
     selected = configured_servers(config, profile, options)
     mcp = None
     if config.mcp_config_paths and selected != []:

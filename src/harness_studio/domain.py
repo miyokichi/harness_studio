@@ -64,13 +64,14 @@ def fixed(draft):
 
 
 # Nominal types have JSON validators. Sums and products are checked recursively.
-from .chat_types import (CHAT_EFFECTS, agent_state, chat_input, command_call, escape_slash, parse_slash,
-                         start_tool, tool_output, tool_queue, tool_request, unknown_command)
+from .chat_types import (CHAT_EFFECTS, agent_state, chat_input, command_call, escape_slash, graph_call,
+                         make_graph_call, parse_slash, route_tool, start_tool, tool_output, tool_queue,
+                         tool_request, unknown_command)
 
 TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue, "ToolRequest": tool_request, "ToolArguments": COMPONENT_TYPES["JSON"],
          "Turn": chat_input, "AttachedTurn": lambda v: chat_input(v) and isinstance(v.get("attachment"), str), "Draft": valid_draft, "Checked": lambda d: valid_draft(d) and fits(d),
          "Text": lambda s: isinstance(s, str), "Decision": lambda s: s in CHOICES, "CommandCall": command_call,
-         **COMPONENT_TYPES}
+         "GraphCall": graph_call, **COMPONENT_TYPES}
 SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
         "AgentReply": {"tools": "ToolQueue", "answer": "Text"},
         "ToolGate": {"ready": "ToolQueue", "confirm": "ToolQueue"},
@@ -79,6 +80,7 @@ SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
         "CommandMode": {"enabled": "Turn", "disabled": "Turn"},
         "CustomCommand": {"found": "CommandReply", "missing": "CommandCall"},
         "AfterTool": {"model": "AgentState", "more": "ToolQueue", "limit": "Text"},
+        "ToolRoute": {"native": "ToolQueue", "graph": "ToolQueue", "invalid": "ToolQueue"},
         "Review": {"ok": "Checked", "invalid": "Draft"},
         "Parsed": {"valid": "Decision", "invalid": "Draft"},
         "Action": {"split": "Draft", "stop": "Text"},
@@ -86,7 +88,7 @@ SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
 
 # Guaranteed representations. Edges may pass these values to a more general input.
 PORT_BASES = {t: ("JSON",) for t in (
-    "Draft", "Turn", "AgentState", "ToolQueue", "ToolRequest", "CommandCall", "LoopState", "LoopItem", "Message", *SUMS)}
+    "Draft", "Turn", "AgentState", "ToolQueue", "ToolRequest", "CommandCall", "GraphCall", "LoopState", "LoopItem", "Message", *SUMS)}
 PORT_BASES.update(Decision=("Text",), Checked=("Draft", "JSON"), Question=("Message", "JSON"))
 
 OPS = {
@@ -109,8 +111,13 @@ OPS = {
     "parse_slash": ("Turn", "CommandCall", parse_slash),
     "escape_slash": ("Turn", "Turn", escape_slash),
     "unknown_command": ("CommandCall", "Text", unknown_command),
+    "text_to_turn": ("Text", "Turn", lambda text: {"message": text if text.strip() else "内容なし"}),
+    "route_agent_tool": ("ToolQueue", "ToolRoute", route_tool),
+    "make_graph_call": ("ToolQueue", "GraphCall", make_graph_call),
+    "bad_graph_args": ("ToolQueue", "Text", lambda queue: "ノードの引数には文字列の text を指定してください。"),
 }
 EFFECTS = {**CHAT_EFFECTS, "LittleAgent": ("AttachedTurn", "Text"), "Judge": ("Draft", "Decision"), "Human": ("Draft", "Decision"),
+           "LLM": ("Text", "Text"), "CallGraphTool": ("GraphCall", "Text"),
            "LanguageModel": ("Message", "Message"), "HumanInput": ("Question", "Text"),
            "Model": ("Text", "Text"), "Recall": ("Draft", "Text"),
            "Retain": ("Outcome", "Outcome"), "Lean": ("Draft", "Review")}

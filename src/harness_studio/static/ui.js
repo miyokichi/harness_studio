@@ -7,8 +7,8 @@ const g = () => doc.graphs[current];
 const parameters = new URLSearchParams(location.search);
 const project = parameters.get("project") ?? (parameters.has("chat") || parameters.has("turn") ? "2" : "1");
 const inputDrafts = new Map();
-const friendly = {chat:"チャット", little_agent:"little-agent", AgentPrepare:"プロンプトを組み立てる",
-  AgentStart:"モデル実行・原文表示の分岐", AgentModel:"モデルを1回呼ぶ", AgentReply:"回答・ツール要求の分岐",
+const friendly = {chat:"チャット", little_agent:"AI エージェント（会話）", AgentPrepare:"プロンプトを組み立てる",
+  AgentStart:"モデル実行・原文表示の分岐", AgentModel:"LLM · ツール対応", AgentReply:"回答・ツール要求の分岐",
   AgentTool:"ツールを1件実行", AfterTool:"ツール実行後の分岐", decline_tools:"ツール要求を断って終了",
   AgentSkills:"入力に合う Skill を選ぶ", AgentRecall:"エージェントの記憶を読む", AgentRemember:"会話を記憶する",
   AgentToolGate:"ツールの確認要否を調べる", AgentApproveTool:"ツール実行の許可を求める", AgentSkipTool:"ツールを実行せずに進む",
@@ -26,7 +26,10 @@ const friendly = {chat:"チャット", little_agent:"little-agent", AgentPrepare
   route:"修復方法を振り分け", accept:"結果を受理", stop:"理由を返す", bad_model:"形式違反を報告",
   reject:"停止を選択", prompt:"入力を整形", remembered_prompt:"事例を入力に追加",
   Judge:"修復方法を要求", Human:"人間に質問", Model:"モデルに質問", Recall:"事例を検索",
-  LanguageModel:"Language Model · 言語モデル", HumanInput:"Human Input · 人の回答を待つ",
+  LLM:"LLM", LanguageModel:"Language Model · 言語モデル", HumanInput:"Human Input · 人の回答を待つ",
+  text_to_turn:"テキストを会話入力にする", route_agent_tool:"ツールの種類で分岐",
+  CallGraphTool:"選んだノードツールを実行", make_graph_call:"ノードに渡すテキストを取り出す",
+  AgentNodeResult:"ノードの結果を LLM に返す", bad_graph_args:"ノードの引数エラーを返す",
   Retain:"結果を記憶", Lean:"Lean で検証", Review:"検証結果で分岐", Parsed:"応答形式で分岐", Action:"修復方法で分岐"};
 const nameOf = x => friendly[x] || x;
 Object.assign(friendly,{ReadFileText:"ファイルの本文を読む",fixed:"最大項目高 ≤ ページ容量なら Split、超過なら Stop",
@@ -62,6 +65,7 @@ const typeInfo = {
   AfterTool:["ツール実行後の分岐"]
 };
 const branchNames = {
+  ToolRoute:{native:"登録ツール",graph:"ノードツール",invalid:"ノードの引数が不正"},
   Review:{ok:"検証を通過",invalid:"検証で不合格"},
   Parsed:{valid:"形式が有効",invalid:"形式違反"},
   Action:{split:"ページを分割",stop:"修復を停止"},
@@ -219,6 +223,18 @@ function agentSettings(){
   }
   renderCatalog({});
   refreshCatalog();
+  const graphOptions=Object.entries(doc.graphs).filter(([name,graph])=>
+    graph.in==="Text" && graph.out==="Text" && !graph.ai_agent && /^[A-Za-z][A-Za-z0-9_]{0,57}$/.test(name));
+  if(graphOptions.length){
+    const group=el("details");group.append(el("summary","ノードをツールとして使う"));
+    for(const [name,graph] of graphOptions){
+      flag(group,`${graphName(name)} · graph_${name}`,graph.as_tool===true,enabled=>{
+        if(enabled)graph.as_tool=true;
+        else delete graph.as_tool;
+      });
+    }
+    panel.append(group);
+  }
   const prompt=el("textarea");prompt.rows=4;prompt.value=options.instructions;
   prompt.oninput=()=>{options.instructions=prompt.value;};
   field(panel,"モデルへの追加指示",prompt);
@@ -649,7 +665,9 @@ function inspect(){
   panel.append(el("p","入力型 · "+dataType(input)));
   if(dataType(input)!==canonicalType(input))panel.append(el("small","入力の形式 · "+canonicalType(input)+"　"+typeDescription(input)));
   if(i.source==="exit")panel.append(el("p","グラフが返す型 · "+dataType(input)));
-  if(i.source==="request" && i.target==="AgentPrepare")panel.append(btn("エージェント設定を開く",()=>showProperties("agentSettings",true)));
+  if((i.source==="request" && i.target==="AgentPrepare") || (i.source==="graph" && doc.graphs[i.target].ai_agent)){
+    panel.append(btn("エージェント設定を開く",()=>showProperties("agentSettings",true)));
+  }
   if(["graph","each"].includes(i.source))panel.append(btn("サブグラフを開く",()=>openSubgraph(i.target)));
   if(i.handler)panel.append(btn("ハンドラを開く",()=>openSubgraph(i.handler)));
   if(i.source==="match_text"){
@@ -742,7 +760,7 @@ function interpretationPicker(value, change, expanded=false){
       if(!expanded && !(source===value.source && target===value.target)){
         if(["tags","tag","plan","function","match_text"].includes(source))continue;
         if(source==="component" && ["LoopStart","Loop","LoopValue","LoopCollect","TextInput","TextOutput"].includes(target))continue;
-        if(source==="request" && !["LanguageModel","HumanInput","ReadFileText"].includes(target))continue;
+        if(source==="request" && !["LLM","HumanInput","ReadFileText"].includes(target))continue;
       }
       const option=el("option",title);
       option.value=String(choices.length);
@@ -1046,10 +1064,27 @@ function dialog(isGraph){
     });
   }else{
     const ids=compatibleDefinitions(), picker=definitionPicker(ids,ids[0],()=>{});
-    if(!ids.length)throw Error("配置できるノード定義を作成してください");
+    if(meta.agent_available)picker.add(new Option("AI エージェント · Text → Text","@ai-agent"),0);
     field(area,"ノード定義",picker);
-    show(()=>placeNode(picker.value));
+    show(async()=>{
+      if(picker.value!=="@ai-agent")return placeNode(picker.value);
+      const graphs=Object.fromEntries(Object.entries(doc.graphs).map(([id,graph])=>
+        [id,{in:graph.in,out:graph.out,ai_agent:graph.ai_agent}]));
+      const result=await api("agent-node",{graphs});
+      if(!$("creator").open || !area.contains(picker))return;
+      placeGraphNode(result);
+    });
   }
+}
+
+function placeGraphNode(result){
+  Object.assign(doc.graphs,result.graphs);
+  loadDefinitions(Object.values(result.graphs));
+  const definition=definitionIds().find(id=>{
+    const {interpretation,output}=doc.node_definitions[id];
+    return interpretation.source==="graph" && interpretation.target===result.main && !interpretation.effect && output==="value";
+  }) ?? addDefinition(definitionFromInstruction({op:"Apply",ref:result.main},g()));
+  placeNode(definition);
 }
 
 function placeNode(definition){
@@ -1109,14 +1144,9 @@ async function toolDialog(){
     const spec=tools.get(picker.value);
     const result=await api("tool-node",{tool:spec.name,graphs:allGraphs});
     if(!$("creator").open || !area.contains(picker))return;
-    Object.assign(doc.graphs,result.graphs);
-    doc.graphs[result.main].tool_sample ??= argumentSample(spec.parameters);
-    loadDefinitions(Object.values(result.graphs));
-    const definition=definitionIds().find(id=>{
-      const {interpretation,output}=doc.node_definitions[id];
-      return interpretation.source==="graph" && interpretation.target===result.main && !interpretation.effect && output==="value";
-    }) ?? addDefinition(definitionFromInstruction({op:"Apply",ref:result.main},g()));
-    placeNode(definition);
+    const graph=result.graphs[result.main] ?? doc.graphs[result.main];
+    graph.tool_sample ??= argumentSample(spec.parameters);
+    placeGraphNode(result);
   });
 }
 function viewOf(graph){return graph?.view?.kind==="conversation" ? graph.view : null;}
@@ -1355,6 +1385,10 @@ async function init(){
     if(found)current=found[0];
   }
   loadDefinitions();
+  if(!Object.values(doc.node_definitions).some(d=>d.interpretation.source==="request" &&
+      d.interpretation.target==="LLM" && !d.interpretation.fields && !d.interpretation.save_as && d.output==="value")){
+    addDefinition(definitionFromInstruction({op:"Perform",ref:"LLM"},g()));
+  }
   selected=g().entry;
   const projectPicker=$("project");
   for(const [id,title] of Object.entries(meta.projects))projectPicker.add(new Option(title,id));
