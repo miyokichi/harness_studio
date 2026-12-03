@@ -56,7 +56,7 @@ class Workspace:
 
         from .agent_runtime import agent_command, custom_command, studio_agent, studio_config
 
-        config = studio_config(self.root, settings.get("_model_connection"))
+        config = studio_config(self.root)
         if op == "AgentCustomCommand":
             return custom_command(config, value)
         if op in ("ReadAttachment", "ReadFileText"):

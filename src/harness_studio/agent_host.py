@@ -13,6 +13,7 @@ from little_agent.mcp.server import McpAgentServer
 
 from .agent_runtime import configured_servers, studio_config, studio_model_client, studio_profile
 from .kernel import Error
+from .model_config import configured_model_server
 
 
 class McpSession(McpAgentServer):
@@ -113,12 +114,12 @@ class McpGraphHost:
         return bool(sessions)
 
 
-def publish(workspace, protocol, doc, mode, port, *, connection=None):
+def publish(workspace, protocol, doc, mode, port):
     graph = ChatGraph(doc)
-    if connection is not None or any(node.get("agent_settings", {}).get("model")
-                                     for flow in doc["graphs"].values() for node in flow["nodes"].values()):
+    if configured_model_server() or any(node.get("agent_settings", {}).get("model")
+                                         for flow in doc["graphs"].values() for node in flow["nodes"].values()):
         mode = "local"
-    config = studio_config(workspace, connection)
+    config = studio_config(workspace)
     profile = studio_profile(config, graph.options)
     if configured_servers(config, profile, graph.options) == []:
         config = replace(config, mcp_config_paths=())

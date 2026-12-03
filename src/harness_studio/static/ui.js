@@ -10,6 +10,7 @@ const inputDrafts = new Map();
 const parameterDrafts = new WeakMap();
 const expandedParameters = new WeakSet();
 const openCardGroups = new Set();
+const defaultRowScript="def run(row, settings):\n    return row\n";
 const narrowSidebar = matchMedia("(max-width: 700px)");
 const friendly = {chat:"チャット", little_agent:"AI エージェント（会話）", AgentPrepare:"プロンプトを組み立てる",
   AgentStart:"モデル実行・原文表示の分岐", AgentModel:"LLM · ツール対応", AgentReply:"回答・ツール要求の分岐",
@@ -109,7 +110,7 @@ function typeDescription(type){
 }
 const say = (msg, error=false) => { $("status").textContent=msg; $("status").className=error?"err":""; };
 async function api(path, data) {
-  const query = ["init","save","check","start","publish","model-connection","agent-models"].includes(path)
+  const query = ["init","save","check","start"].includes(path)
     ? "?project="+encodeURIComponent(project) : "";
   const res=await fetch("/api/"+path+query, data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
   const result=await res.json(); if(!res.ok) throw Error(result.error); return result;
@@ -200,19 +201,7 @@ function projectSettingsDialog(){
   const {area,show}=creator("プロジェクト設定","適用");
   const original=doc.agent ?? meta.agent_defaults;
   const options=structuredClone(original);
-  const connection=meta.model_connection ?? {base_url:"",has_api_key:false};
-  const provider=el("fieldset");
-  provider.append(el("legend","モデルサーバー"));
-  const serverUrl=el("input");serverUrl.type="url";serverUrl.value=connection.base_url;
-  serverUrl.placeholder="http://127.0.0.1:8080/v1";
-  field(provider,"サーバーURL",serverUrl);
-  const apiKey=el("input");apiKey.type="password";apiKey.autocomplete="new-password";
-  apiKey.placeholder=connection.has_api_key?"保存済み":"APIキー";
-  field(provider,"APIキー",apiKey);
-  const removeKey=connection.has_api_key?settingCheckbox(provider,"保存済みのAPIキーを消去",false,enabled=>{
-    apiKey.disabled=enabled;
-  }):null;
-  area.append(provider);
+  area.append(el("small","モデルサーバー、既定モデル、APIキーは起動フォルダの .env で設定します。"));
   const catalogArea=el("div"), feedback=el("p");
   feedback.setAttribute("role","status");
   area.append(catalogArea);
@@ -279,16 +268,7 @@ function projectSettingsDialog(){
   settingCheckbox(area,"永続メモリを使う",options.memory,enabled=>{options.memory=enabled;});
   settingCheckbox(area,"会話コマンドを使う",options.commands,enabled=>{options.commands=enabled;});
   if(options.cli_tools.length)namesEditor(area,"CLI で許可する追加ツール","cli_tools",[]);
-  show(async()=>{
-    const baseUrl=serverUrl.value.trim();
-    if(baseUrl!==connection.base_url || apiKey.value.trim() || removeKey?.checked){
-      const changes={base_url:baseUrl};
-      if(removeKey?.checked)changes.api_key="";
-      else if(apiKey.value.trim())changes.api_key=apiKey.value.trim();
-      meta.model_connection=await api("model-connection",changes);
-      delete meta.agent_models;
-      apiKey.value="";
-    }
+  show(()=>{
     if(JSON.stringify(options)!==JSON.stringify(original))doc.agent=options;
     for(const [name,graph] of graphOptions){
       if(graphTools.has(name))graph.as_tool=true;
@@ -314,7 +294,15 @@ function definitionFromInstruction(node, graph) {
       interpretation = {source:"exit", input:graph.out};
       name = "グラフの出力 · " + dataType(graph.out);
       break;
-    case "ForEach": interpretation={source:"each",target:ref};name="各行を処理 · "+graphName(ref);break;
+    case "ForEach":
+      if(Object.hasOwn(node,"row_python")){
+        interpretation={source:"each",python:node.row_python,settings:node.row_settings??{}};
+        name="各行を処理";
+      }else{
+        interpretation={source:"each",target:ref};
+        name="各行を処理 · "+graphName(ref);
+      }
+      break;
     case "Case": interpretation = {source:"tags", target:ref}; break;
     case "MatchText":
       interpretation = {source:"match_text", input:node.input, field:node.field ?? "",
@@ -366,7 +354,12 @@ function resolveDefinition(definition) {
   const i = definition.interpretation;
   let instruction, input, output;
   switch(i.source){
-    case "each": return {instruction:{op:"ForEach",ref:i.target},input:"Table",outputs:{next:"Table"},result:"Table"};
+    case "each": {
+      const instruction=Object.hasOwn(i,"python")
+        ? {op:"ForEach",row_python:i.python,row_settings:i.settings??{}}
+        : {op:"ForEach",ref:i.target};
+      return {instruction,input:"Table",outputs:{next:"Table"},result:"Table"};
+    }
     case "exit": return {instruction:{op:"Return"}, input:i.input, outputs:{}};
     case "tags": return {instruction:{op:"Case",ref:i.target}, input:i.target, outputs:meta.sums[i.target]};
     case "match_text":
@@ -426,12 +419,21 @@ function resolveDefinition(definition) {
 }
 function addDefinition(definition){
   const id="d"+crypto.randomUUID();
-  doc.node_definitions[id]=definition;
+  doc.node_definitions[id]={generated:true,...definition};
   return id;
 }
+function definitionKey({name, interpretation, output}){
+  return JSON.stringify([name,interpretation,output]);
+}
 function nodeDefinition(node, definition=doc.node_definitions[node.definition]){
-  if(!node.parameter_overrides)return definition;
   const interpretation=definition.interpretation;
+  if(interpretation.source==="each" && node.row_processing){
+    const row=node.row_processing;
+    return {...definition,interpretation:row.mode==="python"
+      ? {source:"each",python:row.python,settings:row.settings}
+      : {source:"each",target:row.graph}};
+  }
+  if(!node.parameter_overrides)return definition;
   return {...definition,interpretation:{
     ...interpretation,settings:{...interpretation.settings,...node.parameter_overrides}
   }};
@@ -447,7 +449,8 @@ function loadDefinitions(graphs=Object.values(doc.graphs)){
     if(i.source==="tag" && i.target==="CommandReply" && i.tag==="turn" && d.name==="会話へ送る として返す")
       d.name="通常のチャットに進む";
   }
-  const existing=new Map(Object.entries(doc.node_definitions).map(([id,d])=>[JSON.stringify(d),id]));
+  const existing=new Map(Object.entries(doc.node_definitions).filter(([,d])=>d.generated!==false)
+    .map(([id,d])=>[definitionKey(d),id]));
   for(const graph of graphs){
     for(const [id,node] of Object.entries(graph.nodes)){
       const placement={edges:node.edges,xy:node.xy};
@@ -467,15 +470,19 @@ function loadDefinitions(graphs=Object.values(doc.graphs)){
       const fields=Object.entries(imported.interpretation);
       if(saved?.interpretation.source==="component" && node.parameter_overrides)
         placement.parameter_overrides=node.parameter_overrides;
+      if(saved?.interpretation.source==="each" && node.row_processing)
+        placement.row_processing=node.row_processing;
       const effective=saved && nodeDefinition(placement,saved).interpretation;
       if(saved && saved.output===imported.output &&
          fields.every(([key,value])=>JSON.stringify(effective[key])===JSON.stringify(value)) &&
          Object.keys(effective).length===fields.length){
+        saved.generated ??= saved.name===imported.name;
         graph.nodes[id]={...placement,definition:node.definition};
         continue;
       }
       delete placement.parameter_overrides;
-      const key=JSON.stringify(imported);
+      delete placement.row_processing;
+      const key=definitionKey(imported);
       if(!existing.has(key))existing.set(key,addDefinition(imported));
       graph.nodes[id]={...placement,definition:existing.get(key)};
     }
@@ -503,6 +510,7 @@ function runtimeDocument(forSave=false){
       if(forSave){
         nodes[id].definition=node.definition;
         if(node.parameter_overrides)nodes[id].parameter_overrides=node.parameter_overrides;
+        if(node.row_processing)nodes[id].row_processing=node.row_processing;
       }
     }
     graphs[name]={...graph,nodes};
@@ -515,7 +523,7 @@ function sig(node) {
 }
 function acceptsInput(output,node){
   const {interpretation:i,output:mode}=nodeDefinition(node);
-  if(i.source==="component" && i.target==="ChatOutput" && mode!=="withInput"){
+  if(i.source==="component" && ["ChatOutput","HumanConfirmation"].includes(i.target) && mode!=="withInput"){
     return connects(output,"Text") || connects(output,"Message");
   }
   return connects(output,sig(node)[0]);
@@ -585,12 +593,12 @@ function openContextMenu(target, x, y){
   if(card){
     selectNode(card);
     const node=g().nodes[selected];
-    const i=doc.node_definitions[node.definition].interpretation;
+    const i=nodeDefinition(node).interpretation;
     item("ノード設定",()=>showProperties("inspector",true));
     if(isAgentCard(i))item("エージェント設定",()=>agentCardDialog(node));
     item("定義を編集",()=>definitionDialog(node.definition));
     item("Python スクリプトを編集",()=>pythonDialog(node));
-    if(["graph","each"].includes(i.source))item("サブグラフを開く",()=>openSubgraph(i.target));
+    if(["graph","each"].includes(i.source) && i.target)item("サブグラフを開く",()=>openSubgraph(i.target));
     if(i.handler)item("ハンドラを開く",()=>openSubgraph(i.handler));
     item("開始点にする",setStartNode);
     item("削除",removeNode,"danger");
@@ -702,7 +710,9 @@ function draw() {
     head.setAttribute("aria-controls","contextMenu");
     if(id===graph.entry)head.append(el("small","開始点"));
     if(n.python)head.append(el("small","Python"));
-    head.ondblclick=()=>{if(["graph","each"].includes(interpretation.source))openSubgraph(interpretation.target);};
+    head.ondblclick=()=>{
+      if(["graph","each"].includes(interpretation.source) && interpretation.target)openSubgraph(interpretation.target);
+    };
     head.onpointerdown=e=>{
       if(e.button!==0)return;
       e.preventDefault();head.focus({preventScroll:true});selectNode(card);
@@ -732,6 +742,9 @@ function draw() {
         wires();
         inspect();
       }));
+    }else if(interpretation.source==="each"){
+      card.classList.add("component-card");
+      card.append(rowProcessingFields(n,card));
     }else if(isAgentCard(interpretation,graph)){
       card.classList.add("component-card");
       const params=el("div");params.className="node-parameters";
@@ -832,35 +845,65 @@ function showCardLibrary(){
   switchSidebar("cardPanel");
   $("cardSearch").focus();
 }
+function catalogDefinitionKey(definition){
+  const i=definition.interpretation;
+  if(definition.name==="LLM" && definition.output==="value" &&
+     i.source==="request" && i.target==="LLM" && !i.fields && !i.save_as){
+    return definitionKey({...definition,interpretation:{source:"component",target:"LLM",settings:{}}});
+  }
+  if(i.source!=="component")return definitionKey(definition);
+  const settings={...meta.components[i.target].defaults,...i.settings};
+  return definitionKey({...definition,interpretation:{...i,settings}});
+}
+function placeStockDefinition(definition,options){
+  const key=catalogDefinitionKey(definition);
+  const id=Object.keys(doc.node_definitions).find(id=>{
+    const existing=doc.node_definitions[id];
+    return existing.generated!==false && existing.interpretation.source===definition.interpretation.source &&
+      catalogDefinitionKey(existing)===key;
+  });
+  placeNode(id ?? addDefinition(definition),options);
+}
 function drawCardLibrary(){
   const searchText=text=>text.normalize("NFKC").toLocaleLowerCase("ja");
   const query=searchText($("cardSearch").value).trim().split(/\s+/).filter(Boolean);
+  const catalogKeys=new Set();
   function definitionItem(definition, place, edit){
     const {input,outputs}=resolveDefinition(definition);
     return {name:definition.name,signature:cardSignature(definition.interpretation,input,outputTypes(outputs)),place,edit};
   }
   function builtIn(node){
     const definition=definitionFromInstruction(node,g());
-    return definitionItem(definition,()=>{
-      const id=Object.keys(doc.node_definitions).find(key=>
-        JSON.stringify(doc.node_definitions[key])===JSON.stringify(definition));
-      placeNode(id ?? addDefinition(definition),{fromLibrary:true});
-    });
+    catalogKeys.add(catalogDefinitionKey(definition));
+    return definitionItem(definition,()=>placeStockDefinition(definition,{fromLibrary:true}));
   }
   const component=target=>builtIn({op:"Apply",ref:"@component",component:target,settings:initialComponentSettings(target)});
-  const compatible=new Set(compatibleDefinitions());
   const groups=[
-    ["入力と出力",["TextInput","TextOutput","ChatInput","ChatOutput"].map(component)],
-    ["プロンプト・モデル",[
-      component("PromptTemplate"),builtIn({op:"Perform",ref:"LLM"}),
-      ...(meta.agent_available?[{name:"AI エージェント",signature:typeLabel("Text → Text"),place:addLibraryAgent}]:[])
-    ]],
-    ["データ処理",["Parser","TypeConvert","DataOperations","StructuredOutput","MessageHistory"].map(component)],
-    ["フロー制御",["IfElse","LoopStart","Loop","LoopValue","LoopCollect","Question"].map(component)],
-    ["ノード定義",definitionIds().map(id=>definitionItem(doc.node_definitions[id],
-      compatible.has(id)?()=>placeNode(id,{fromLibrary:true}):null,()=>definitionDialog(id)))]
+    ["入力と出力",[...["TextInput","TextOutput","ChatInput","ChatOutput"].map(component),builtIn({op:"Return"})]],
+    ["プロンプト・モデル",["PromptTemplate","LLM"].map(component)],
+    ["データ処理",["DataOperations","TypeConvert","StructuredOutput","MessageHistory"].map(component)],
+    ["フロー制御",[component("IfElse"),builtIn({op:"ForEach",row_python:defaultRowScript}),
+      component("HumanConfirmation")]]
   ];
   if(meta.agent_available)groups.push(["ツール",[{name:"little-agent のツールを選ぶ",place:toolDialog}]]);
+  const subgraphs=Object.keys(doc.graphs)
+    .filter(name=>{
+      const graph=doc.graphs[name];
+      return name!==current && !graph.ai_agent && !graph.agent_body && !graph.tool;
+    })
+    .sort((a,b)=>graphName(a).localeCompare(graphName(b),"ja"))
+    .map(name=>builtIn({op:"Apply",ref:name}));
+  if(meta.agent_available && !g().ai_agent){
+    subgraphs.unshift({name:"AI エージェント",signature:"text → text",place:addLibraryAgent});
+  }
+  groups.push(["サブグラフ",subgraphs]);
+  const custom=compatibleDefinitions().flatMap(id=>{
+    const definition=doc.node_definitions[id];
+    if(definition.generated===true ||
+       (definition.generated===undefined && catalogKeys.has(catalogDefinitionKey(definition))))return [];
+    return [definitionItem(definition,()=>placeNode(id,{fromLibrary:true}),()=>definitionDialog(id))];
+  });
+  groups.push(["ノード定義",custom]);
   const library=$("cardLibrary"), sections=[];
   for(const [name,items] of groups){
     const matches=items.filter(item=>{
@@ -880,10 +923,6 @@ function drawCardLibrary(){
     for(const item of matches){
       const row=el("div");row.className="library-row";
       const add=btn(item.name,item.place,"library-card");
-      if(!item.place){
-        add.disabled=true;
-        add.title="このグラフの出力型に対応していません";
-      }
       if(item.signature)add.append(el("small",item.signature));
       row.append(add);
       if(item.edit){
@@ -944,6 +983,7 @@ function inspect(){
     }
     n.definition=id;
     delete n.parameter_overrides;
+    delete n.row_processing;
     parameterDrafts.delete(n);
     expandedParameters.delete(n);
     armed=null;
@@ -961,7 +1001,7 @@ function inspect(){
   }
   if(i.source==="exit")panel.append(el("p","グラフが返す型 · "+dataType(input)));
   if(isAgentCard(i))panel.append(btn("エージェント設定",()=>agentCardDialog(n)));
-  if(["graph","each"].includes(i.source))panel.append(btn("サブグラフを開く",()=>openSubgraph(i.target)));
+  if(["graph","each"].includes(i.source) && i.target)panel.append(btn("サブグラフを開く",()=>openSubgraph(i.target)));
   if(i.handler)panel.append(btn("ハンドラを開く",()=>openSubgraph(i.handler)));
   if(i.source==="match_text"){
     panel.append(el("p",`${i.field || "入力全体"}${i.trim ? "（前後の空白を除いて比較）" : ""}を上から照合し、最初に一致した端子に入力を渡します。`));
@@ -1079,12 +1119,14 @@ function newProjectDialog(){
 async function pythonDialog(node){
   const definition=nodeDefinition(node);
   const i=definition.interpretation;
+  if(i.source==="each" && Object.hasOwn(i,"python") && node.python===undefined)return rowPythonDialog(node);
+  const legacyLLM=i.source==="request" && i.target==="LLM" && !i.fields;
   let initial=node.python, loadError;
-  if(initial===undefined && ["function","component"].includes(i.source)){
+  if(initial===undefined && (["function","component","tool_request"].includes(i.source) || legacyLLM)){
     try{initial=(await api("node-script",{source:i.source,target:i.target})).code;}
     catch(error){loadError="登録コードを読み込めませんでした。"+error.message;}
   }
-  initial ??= "def run(value):\n    return continue_with(value)\n";
+  initial ??= "def run(value, settings):\n    return continue_with(value)\n";
   const {instruction,input,outputs,result}=resolveDefinition(definition);
   const {area,show}=creator("Python スクリプトを編集","適用");
   area.append(el("p",definition.name+" · 入力型 "+typeName(input)));
@@ -1094,11 +1136,11 @@ async function pythonDialog(node){
   }else{
     area.append(el("p","置き換える結果の型 · "+typeName(result ?? input)));
   }
+  if(legacyLLM || (i.source==="component" && meta.components[i.target].effect)){
+    area.append(el("p","request(value) を返すと、その値でカードの要求を実行します。"));
+  }
   area.append(el("p","continue_with(value) を返すと、その値を入力にして元の処理へ進みます。"));
-  const code=el("textarea");code.className="python-source";code.rows=12;
-  code.spellcheck=false;code.autocapitalize="off";
-  code.value=initial;
-  field(area,"Python スクリプト",code);
+  const code=pythonField(area,initial);
   const remove=btn("スクリプトを外す",()=>{code.value="";code.focus();});
   area.append(remove,el("small","「適用」でこのノードに反映し、画面上部の「保存」でプロジェクトに記録します。"));
   show(async()=>{
@@ -1115,6 +1157,88 @@ async function pythonDialog(node){
   });
   if(loadError)$("creatorError").textContent=loadError;
 }
+function pythonField(area,source){
+  const code=el("textarea");code.className="python-source";code.rows=12;
+  code.spellcheck=false;code.autocapitalize="off";
+  code.value=source;
+  field(area,"Python スクリプト",code);
+  return code;
+}
+function rowPythonDialog(node){
+  const options=rowProcessing(node);
+  const {area,show}=creator("各行のPythonを編集","適用");
+  area.append(el("p","run(row, settings) に一行分のデータと設定を渡します。結果の一行を JSON オブジェクトとして返します。"));
+  const code=pythonField(area,options.python);
+  show(async()=>{
+    await api("check-python",{source:code.value});
+    node.row_processing={...options,python:code.value};
+    draw();
+  });
+}
+function rowProcessing(node){
+  const i=doc.node_definitions[node.definition].interpretation;
+  return {
+    mode:Object.hasOwn(i,"python")?"python":"graph",
+    graph:i.target??"",python:i.python??defaultRowScript,settings:i.settings??{},
+    ...node.row_processing
+  };
+}
+function rowGraphs(){
+  return Object.keys(doc.graphs).filter(key=>{
+    const graph=doc.graphs[key];
+    return connects("JSON",graph.in) && connects(graph.out,"JSON");
+  });
+}
+function createRowGraph(){
+  let key="process_row", index=1;
+  while(Object.hasOwn(doc.graphs,key) || Object.hasOwn(meta.ops,key))key="process_row_"+(++index);
+  const row={in:"JSON",out:"JSON",entry:"end",nodes:{end:{op:"Return",edges:{}}}};
+  doc.graphs[key]=row;
+  loadDefinitions([row]);
+  return key;
+}
+function rowProcessingFields(node,card){
+  const options=rowProcessing(node), params=el("div");
+  params.className="node-parameters";
+  params.onfocusin=()=>selectNode(card);
+  function update(changes,focusLabel){
+    Object.assign(options,changes);
+    node.row_processing={...options};
+    if(focusLabel){
+      draw();
+      $("nodes").querySelector(`[data-node="${card.dataset.node}"] select[aria-label="${focusLabel}"]`)?.focus();
+    }
+  }
+  field(params,"各行の処理",select(["python","graph"],options.mode,mode=>{
+    parameterDrafts.get(node)?.delete("row_settings");
+    update({mode},"各行の処理");
+  },mode=>mode==="python"?"Python 関数":"サブグラフ"));
+  if(options.mode==="graph"){
+    field(params,"サブグラフ",select(["",...rowGraphs()],options.graph,graph=>{
+      update({graph},"サブグラフ");
+    },key=>key?graphName(key):"サブグラフを選択"));
+    if(options.graph)params.append(btn("サブグラフを開く",()=>openSubgraph(options.graph),"subgraph-link"));
+    params.append(btn("＋ 行のグラフを作成",()=>{
+      update({graph:createRowGraph()});
+      openSubgraph(options.graph);
+    },"subgraph-link"));
+  }else{
+    const key="row_settings", spec={defaults:{row_settings:{}},choices:{}};
+    const control=componentSettingControl(spec,key,options.settings,settings=>{
+      parameterDrafts.get(node)?.delete(key);
+      update({settings});
+    },{
+      raw:parameterDrafts.get(node)?.get(key),
+      invalid(value){
+        if(!parameterDrafts.has(node))parameterDrafts.set(node,new Map());
+        parameterDrafts.get(node).set(key,value);
+      }
+    });
+    compactParameterField(params,componentSettingLabels[key],control,raw=>parseComponentJson(spec,key,raw,true));
+    params.append(btn("Python スクリプトを編集",()=>rowPythonDialog(node),"subgraph-link"));
+  }
+  return params;
+}
 function interpretationPicker(value, change, expanded=false){
   const picker=el("select"), choices=[];
   function group(label, source, targets){
@@ -1122,8 +1246,8 @@ function interpretationPicker(value, change, expanded=false){
     for(const [target,title] of targets){
       if(!expanded && !(source===value.source && target===value.target)){
         if(["tags","tag","plan","function","match_text"].includes(source))continue;
-        if(source==="component" && ["LoopStart","Loop","LoopValue","LoopCollect","TextInput","TextOutput"].includes(target))continue;
-        if(source==="request" && !["LLM","HumanInput","ReadFileText"].includes(target))continue;
+        if(source==="component" && ["Parser","LoopStart","Loop","LoopValue","LoopCollect","Question"].includes(target))continue;
+        if(source==="request" && target!=="ReadFileText")continue;
       }
       const option=el("option",title);
       option.value=String(choices.length);
@@ -1139,8 +1263,8 @@ function interpretationPicker(value, change, expanded=false){
     return [key,`${spec.label} · ${cardSignature({source:"component",target:key},input,outputTypes(outputs))}`];
   }));
   group("登録関数","function",signatures(Object.entries(meta.ops)));
-  const rows=Object.entries(doc.graphs).filter(([,g])=>connects("JSON",g.in) && connects(g.out,"JSON"));
-  group("繰り返し","each",[...rows.map(([key])=>[key,"各行を処理 · "+graphName(key)]),["","各行を処理 · 行のグラフを作成"]]);
+  group("繰り返し","each",[[undefined,"各行を処理 · Python 関数"],
+    ...rowGraphs().map(key=>[key,"各行を処理 · "+graphName(key)]),["","各行を処理 · 行のグラフを作成"]]);
   group("要求","request",signatures(Object.entries(meta.effects)));
   group("サブグラフ","graph",signatures(Object.entries(doc.graphs).map(([key,graph])=>[key,[graph.in,graph.out]]),graphName));
   group("タグ付きの値","tags",Object.entries(meta.sums).map(([key,branches])=>
@@ -1168,7 +1292,7 @@ const componentSettingLabels={
   operator:"比較方法",match:"比較する文字列",trim:"前後の空白を除く",case_sensitive:"大文字・小文字を区別する",
   true_result:"一致時に返すテキスト（JSON 文字列、null は元の値）",
   false_result:"不一致時に返すテキスト（JSON 文字列、null は元の値）",
-  actions:"回答の選択肢（JSON 配列）"
+  actions:"回答の選択肢（JSON 配列）",row_settings:"Pythonの設定（JSON）"
 };
 const primaryParameters={
   PromptTemplate:["template","system"],
@@ -1177,8 +1301,11 @@ const primaryParameters={
   IfElse:["operator","match"],
   StructuredOutput:["schema"],
   Question:["actions"],
+  HumanConfirmation:["text","actions"],
   MessageHistory:["role"]
 };
+const componentSettingName=(target,key)=>target==="HumanConfirmation" && key==="text"
+  ? "質問文" : componentSettingLabels[key]??key;
 const invalidSettingJson="設定に合う JSON を入力してください";
 function parseComponentJson(spec,key,raw,inline){
   const value=JSON.parse(raw);
@@ -1368,7 +1495,7 @@ function inlineParameters(node,card,updatePorts){
   const params=el("div");params.className="node-parameters";
   params.onfocusin=()=>selectNode(card);
   function add(parent,key){
-    const title=componentSettingLabels[key]??key;
+    const title=componentSettingName(target,key);
     function manual(fieldArea){
       const control=componentSettingControl(spec,key,values[key],value=>{
         parameterDrafts.get(node)?.delete(key);
@@ -1420,7 +1547,7 @@ function componentSettings(behavior, interpretation, refresh){
   }
   for(const key of editableComponentSettings(interpretation.target)){
     const defaultValue=spec.defaults[key];
-    const value=Object.hasOwn(settings,key)?settings[key]:defaultValue, label=componentSettingLabels[key]??key;
+    const value=Object.hasOwn(settings,key)?settings[key]:defaultValue, label=componentSettingName(interpretation.target,key);
     const control=componentSettingControl(spec,key,value,next=>{
       settings[key]=next;
       if(spec.choices[key] || key.endsWith("_type"))refresh(label);
@@ -1463,6 +1590,7 @@ function definitionDialog(id){
         rules:[{label:"match",mode:"exact",values:[""]}]});
       if(value.source==="tag")value.tag=Object.keys(meta.sums[value.target])[0];
       if(value.source==="each" && !name.value.trim())name.value="各行を処理";
+      if(value.source==="each" && value.target===undefined)Object.assign(value,{python:defaultRowScript,settings:{}});
       if(value.source==="request" && meta.sums[meta.effects[value.target][1]])draft.output="branches";
       if(value.source==="component"){
         value.settings=initialComponentSettings(value.target);
@@ -1585,13 +1713,7 @@ function definitionDialog(id){
     const i=draft.interpretation;
     if(i.save_as && (!i.save_as.input.trim() || !i.save_as.result.trim() || i.save_as.input===i.save_as.result))
       throw Error("入力と結果には異なるフィールド名を指定してください");
-    if(i.source==="each" && !i.target){
-      let key="process_row", index=1;
-      while(doc.graphs[key])key="process_row_"+(++index);
-      i.target=key;
-      const row={in:"JSON",out:"JSON",entry:"end",nodes:{end:{op:"Return",edges:{}}}};
-      doc.graphs[key]=row;loadDefinitions([row]);
-    }
+    if(i.source==="each" && i.target==="")i.target=createRowGraph();
     if(i.source==="component"){
       const invalid=behavior.querySelector(":invalid");
       if(invalid)throw Error(invalid.validationMessage);
@@ -1620,12 +1742,13 @@ function definitionDialog(id){
     if(original){
       const graphs=Object.values(doc.graphs).filter(graph=>Object.values(graph.nodes).some(node=>node.definition===id));
       if(i.source==="exit" && graphs.some(graph=>!sameType(graph.out,i.input)))throw Error("配置先のグラフの出力型と一致させてください");
-      doc.node_definitions[id]=draft;
+      doc.node_definitions[id]={...draft,generated:false};
       for(const graph of graphs){
         if(original.interpretation.source!==i.source || original.interpretation.target!==i.target){
           for(const node of Object.values(graph.nodes)){
             if(node.definition!==id)continue;
             delete node.parameter_overrides;
+            if(i.source!=="each")delete node.row_processing;
             delete node.parameter_bindings;
             delete node.agent_settings;
             parameterDrafts.delete(node);
@@ -1636,7 +1759,7 @@ function definitionDialog(id){
       }
       armed=null;
     }else{
-      addDefinition(draft);
+      addDefinition({...draft,generated:false});
     }
     draw();
     say(original?"ノード定義を更新しました":"カード一覧の「ノード定義」から配置できます");
@@ -1663,11 +1786,7 @@ function newGraphDialog(){
 function placeGraphNode(result,options){
   Object.assign(doc.graphs,result.graphs);
   loadDefinitions(Object.values(result.graphs));
-  const definition=definitionIds().find(id=>{
-    const {interpretation,output}=doc.node_definitions[id];
-    return interpretation.source==="graph" && interpretation.target===result.main && !interpretation.effect && output==="value";
-  }) ?? addDefinition(definitionFromInstruction({op:"Apply",ref:result.main},g()));
-  placeNode(definition,options);
+  placeStockDefinition(definitionFromInstruction({op:"Apply",ref:result.main},g()),options);
 }
 
 function libraryCardPosition(card){
@@ -2002,9 +2121,9 @@ async function init(){
     if(found)current=found[0];
   }
   loadDefinitions();
-  if(!Object.values(doc.node_definitions).some(d=>d.interpretation.source==="request" &&
-      d.interpretation.target==="LLM" && !d.interpretation.fields && !d.interpretation.save_as && d.output==="value")){
-    addDefinition(definitionFromInstruction({op:"Perform",ref:"LLM"},g()));
+  if(!Object.values(doc.node_definitions).some(d=>d.interpretation.source==="component" &&
+      d.interpretation.target==="LLM" && !d.interpretation.save_as && d.output==="value")){
+    addDefinition(definitionFromInstruction({op:"Apply",ref:"@component",component:"LLM",settings:{}},g()));
   }
   selected=g().entry;
   const projectPicker=$("project");
@@ -2016,7 +2135,7 @@ async function init(){
   $("projectSettings").hidden=!meta.agent_available;
   $("projectSettings").onclick=projectSettingsDialog;
   $("exportGraph").onclick=exportGraph;
-  $("model").value=doc.agent?"demo":"fixture-invalid";
+  $("model").value=doc.agent?(meta.model_server_configured?"local":"demo"):"fixture-invalid";
   $("skill").value=meta.skill;
   $("workspacePath").textContent=meta.workspace;
   $("input").oninput=()=>inputDrafts.set(current,$("input").value);

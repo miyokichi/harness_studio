@@ -10,6 +10,7 @@ import webbrowser
 
 from .chat_graph import agent_nodes, chat_graph, open_chat_graph, tool_nodes, validate_cli_graph
 from .chat_types import AGENT_PARAMETER_BINDINGS, STUDIO_TOOLS, agent_options
+from .cards import tool_request
 from .components import COMPONENTS, catalog, model_messages
 from .domain import CHOICES, EFFECTS, OPS, PORT_BASES, SAMPLE, SKILL, SUMS, TYPES
 from .examples import chain, example, upgrade_layout_graphs
@@ -17,6 +18,7 @@ from .execution_views import (CONVERSATION_INPUTS, CONVERSATION_OUTPUTS, TURN_VI
                               conversation_input, conversation_view, run_conversation, run_project)
 from .kernel import Error, TYPE_ALIASES
 from .local_chat import Workspace
+from .model_config import configured_model_server, load_llm_env
 from .python_nodes import compile_script, editable_script
 from .slides import pptx_bytes
 from .store import HUMAN_EFFECTS, KERNEL, Store
@@ -35,6 +37,8 @@ def node_source(kind, key, workspace):
         functions = [OPS[key][2]]
     elif kind == "component":
         functions = [COMPONENTS[key].run]
+    elif kind == "tool_request":
+        functions = [tool_request.run]
     elif kind == "request" and key in HUMAN_EFFECTS:
         functions = [Store.consume]
     elif kind == "request" and key == "LLM" and workspace.agent_available:
@@ -142,11 +146,6 @@ class App(BaseHTTPRequestHandler):
             doc["agent"] = agent_options(doc["agent"])
         return doc
 
-    @staticmethod
-    def model_connection_summary(connection):
-        return {"base_url": connection["base_url"] if connection else "",
-                "has_api_key": bool(connection and connection["api_key"])}
-
     def publication(self, data):
         protocol = data["protocol"]
         if protocol not in ("a2a", "mcp"):
@@ -156,9 +155,8 @@ class App(BaseHTTPRequestHandler):
             self.server.workspace.require_agent()
             from .agent_host import publish
 
-            connection = self.server.store.model_connection(self.project_id())
             service = publish(self.server.workspace.root, protocol, data["doc"], data.get("model", "local"),
-                              self.server.server_port, connection=connection)
+                              self.server.server_port)
         with self.server.publication_lock:
             previous = self.server.publications.pop(protocol, None)
             if service is not None:
@@ -258,7 +256,7 @@ class App(BaseHTTPRequestHandler):
                               "projects": self.project_titles(),
                               "agent_tools": STUDIO_TOOLS, "agent_defaults": agent_options({}),
                               "agent_parameter_bindings": sorted(AGENT_PARAMETER_BINDINGS),
-                              "model_connection": self.model_connection_summary(store.model_connection(project)),
+                              "model_server_configured": configured_model_server(),
                               "agent_available": self.server.workspace.agent_available,
                               "workspace": str(self.server.workspace.root),
                               "sample": SAMPLES.get(doc["graphs"][doc["main"]]["in"]), "samples": SAMPLES,
@@ -318,15 +316,11 @@ class App(BaseHTTPRequestHandler):
                 result = self.export_text(data)
             elif path == "/api/agent-catalog":
                 result = self.server.workspace.catalog(data["agent"], data.get("connect", False))
-            elif path == "/api/model-connection":
-                connection = store.set_model_connection(self.project_id(), data["base_url"], data.get("api_key"))
-                result = self.model_connection_summary(connection)
             elif path == "/api/agent-models":
                 self.server.workspace.require_agent()
                 from .agent_runtime import studio_config, studio_model_client
 
-                connection = store.model_connection(self.project_id())
-                config = studio_config(self.server.workspace.root, connection)
+                config = studio_config(self.server.workspace.root)
                 try:
                     models = studio_model_client(config, "local").list_models()
                 except RuntimeError as exc:
@@ -354,9 +348,12 @@ class App(BaseHTTPRequestHandler):
                 kind, key = data["source"], data["target"]
                 if kind == "function":
                     result = {"code": editable_script(OPS[key][2])}
-                elif kind == "component":
+                elif kind == "component" or (kind == "request" and key == "LLM"):
                     item = COMPONENTS[key]
-                    result = {"code": editable_script(item.run, component=True, branching="next" not in item.outputs)}
+                    result = {"code": editable_script(item.run, component=True, branching="next" not in item.outputs,
+                                                      request=item.effect is not None)}
+                elif kind == "tool_request":
+                    result = {"code": editable_script(tool_request.run, component=True)}
                 else:
                     raise Error("この処理には編集用の登録関数がありません")
             elif path in ("/api/save", "/api/check"):
@@ -410,6 +407,10 @@ def main():
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args()
+    try:
+        load_llm_env(Path.cwd() / ".env")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     server = ThreadingHTTPServer(("127.0.0.1", args.port), App)
     server.publications = {}
     server.publication_lock = Lock()

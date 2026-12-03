@@ -14,6 +14,7 @@ from harness_studio.app import App
 from harness_studio.chat_graph import chat_graph, open_chat_graph, tool_nodes
 from harness_studio.execution_views import TURN_VIEW, conversation_input, run_conversation
 from harness_studio.local_chat import Workspace
+from harness_studio.model_config import LLM_ENV_NAMES, load_llm_env, model_config
 from harness_studio.store import Store
 from little_agent.agent import Agent
 from little_agent.a2a.client import A2AClient
@@ -214,7 +215,7 @@ class ChatTests(unittest.TestCase):
         self.assertNotIn("shared default", seen[1])
         self.assertEqual(run["state"]["value"], "finished")
 
-    def test_project_model_connection_and_card_prompt_and_model(self):
+    def test_dotenv_model_connection_and_card_prompt_and_model(self):
         from harness_studio.agent_runtime import studio_config, studio_model_client
 
         requests = []
@@ -245,10 +246,16 @@ class ChatTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         url = f"http://127.0.0.1:{server.server_port}/v1"
-        connection = self.store.set_model_connection(2, url, token)
-        client = studio_model_client(studio_config(self.root, connection), "local")
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in LLM_ENV_NAMES:
+            os.environ.pop(name, None)
+        env_path = self.root / ".env"
+        env_path.write_text(f'LLM_BASE_URL="{url}"\nLLM_MODEL=default-model\nLLM_API_KEY={token}\n', encoding="utf-8")
+        load_llm_env(env_path)
+        client = studio_model_client(studio_config(self.root), "local")
         self.assertEqual(client.list_models(), ["another-model", "selected-model"])
-        self.assertIsNone(self.store.model_connection(1))
 
         doc = chat_graph()
         doc["agent"]["instructions"] = "legacy system instructions"
@@ -277,8 +284,26 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(self.store.start(doc, {"message": "two agents"}, settings)["state"]["value"], "finished")
         self.assertEqual([request[2]["model"] for request in requests[-2:]], ["selected-model", "another-model"])
 
-        self.assertEqual(self.store.set_model_connection(2, url)["api_key"], token)
-        self.assertEqual(self.store.set_model_connection(2, url + "/other")["api_key"], "")
+        workflow["nodes"]["n1"].pop("agent_settings")
+        self.assertEqual(self.store.start(doc, {"message": "default model"}, settings)["state"]["value"], "finished")
+        self.assertEqual(requests[-1][2]["model"], "default-model")
+
+    def test_dotenv_preserves_environment_overrides_and_blank_key(self):
+        with patch.dict(os.environ, clear=True):
+            os.environ["LLM_MODEL"] = "environment-model"
+            os.environ["OPENAI_API_KEY"] = "unrelated-key"
+            path = self.root / ".env"
+            path.write_text(
+                'LLM_BASE_URL="http://127.0.0.1:8080/v1/" # URL\n'
+                'LLM_MODEL="file model"\nLLM_API_KEY=\nexport LLM_API=responses\n',
+                encoding="utf-8-sig",
+            )
+            load_llm_env(path)
+            config = model_config()
+            self.assertEqual(config.base_url, "http://127.0.0.1:8080/v1")
+            self.assertEqual(config.model, "environment-model")
+            self.assertEqual(config.api_key, "")
+            self.assertEqual(config.api, "responses")
 
     def test_exported_graph_uses_active_profile_tools_and_confirmation(self):
         doc = chat_graph()

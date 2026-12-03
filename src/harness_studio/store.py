@@ -6,7 +6,6 @@ import sqlite3
 import uuid
 import time
 from contextlib import contextmanager
-from urllib.parse import urlsplit
 
 from .adapters import dispatch
 from .chat_types import (
@@ -14,15 +13,18 @@ from .chat_types import (
 )
 from .domain import EFFECTS, OPS, PORT_BASES, TYPES, SUMS
 from .kernel import Error, Kernel, digest
+from .model_config import configured_model_server
 from .python_nodes import PYTHON_EFFECT
 
 KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, set(EFFECTS) - {"Judge"}, PORT_BASES)
-BUILD = hashlib.sha256(b"".join(
-    files(__package__).joinpath(name).read_bytes()
-    for name in ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py",
+PACKAGE = files(__package__)
+RUNTIME_FILES = ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py",
                  "chat_graph.py", "chat_types.py", "agent_runtime.py", "python_nodes.py", "components.py",
-                 "json_schema.py", "lean/Contracts.lean")
-)).hexdigest()
+                 "json_schema.py", "model_config.py", "lean/Contracts.lean")
+CARD_FILES = sorted((file for file in PACKAGE.joinpath("cards").iterdir() if file.name.endswith(".py")),
+                    key=lambda file: file.name)
+BUILD = hashlib.sha256(b"".join(file.read_bytes() for file in
+    [*(PACKAGE.joinpath(name) for name in RUNTIME_FILES), *CARD_FILES])).hexdigest()
 HUMAN_EFFECTS = {"Human", "AgentApproveTool", "HumanInput"}
 
 
@@ -32,9 +34,6 @@ class Store:
         with self.transaction() as db:
             db.execute("create table if not exists runs(id text primary key, payload text not null)")
             db.execute("create table if not exists project(id integer primary key, doc text)")
-            db.execute("""create table if not exists project_model(
-                project integer primary key, base_url text not null, api_key text not null, version text not null
-            )""")
 
     @contextmanager
     def transaction(self):
@@ -67,44 +66,6 @@ class Store:
             return [{"id": r["id"], "status": r["state"]["status"]} for (raw,) in rows if (r := json.loads(raw))]
 
     @staticmethod
-    def read_model_connection(db, project):
-        row = db.execute("select base_url, api_key, version from project_model where project=?", (project,)).fetchone()
-        return dict(zip(("base_url", "api_key", "version"), row)) if row else None
-
-    def model_connection(self, project):
-        with self.transaction() as db:
-            return self.read_model_connection(db, project)
-
-    def set_model_connection(self, project, base_url, api_key=None):
-        if not isinstance(base_url, str) or (api_key is not None and not isinstance(api_key, str)):
-            raise Error("サーバーURLとAPIキーはテキストで指定してください")
-        base_url = base_url.strip().rstrip("/")
-        if base_url:
-            parts = urlsplit(base_url)
-            if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
-                    or parts.query or parts.fragment or any(char.isspace() for char in base_url)):
-                raise Error("OpenAI互換サーバーのURLを指定してください")
-            _ = parts.port  # Reject invalid ports before saving the connection.
-        elif api_key:
-            raise Error("APIキーを保存するにはサーバーURLを指定してください")
-        if api_key is not None and any(not 33 <= ord(char) <= 126 for char in api_key):
-            raise Error("APIキーは空白を含まない半角文字で入力してください")
-        with self.transaction() as db:
-            current = self.read_model_connection(db, project)
-            if not base_url:
-                db.execute("delete from project_model where project=?", (project,))
-                return None
-            if api_key is None:
-                api_key = current["api_key"] if current and current["base_url"] == base_url else ""
-            if current and current["base_url"] == base_url and current["api_key"] == api_key:
-                return current
-            version = uuid.uuid4().hex
-            db.execute("""insert into project_model values (?, ?, ?, ?)
-                on conflict(project) do update set base_url=excluded.base_url, api_key=excluded.api_key,
-                version=excluded.version""", (project, base_url, api_key, version))
-            return {"base_url": base_url, "api_key": api_key, "version": version}
-
-    @staticmethod
     def drive(r):
         try:
             KERNEL.drive(r["doc"], r["state"])
@@ -120,8 +81,6 @@ class Store:
              "input": value, "settings": settings, "state": KERNEL.initial(doc, value)}
         self.drive(r)
         with self.transaction() as db:
-            if connection := self.read_model_connection(db, settings.get("project")):
-                settings["project_model_version"] = connection["version"]
             self.save(db, r)
         return self.pump(r["id"]) if dispatch else r
 
@@ -166,12 +125,7 @@ class Store:
                     if overrides:
                         options = agent_card_effect_settings(agent_options(settings.get("agent", {})), overrides)
                         settings = dict(settings, agent=options)
-                    if version := settings.get("project_model_version"):
-                        connection = self.model_connection(settings["project"])
-                        if connection is None or connection["version"] != version:
-                            raise Error("モデルの接続設定が変わりました。新しい実行を開始してください")
-                        settings = dict(settings, _model_connection=connection, chat_model="local")
-                    elif overrides.get("model"):
+                    if configured_model_server() or overrides.get("model"):
                         settings = dict(settings, chat_model="local")
                 if p["op"] == "AgentTool":
                     settings = dict(settings, _approved_tool=self.approved_tool(s["events"]))

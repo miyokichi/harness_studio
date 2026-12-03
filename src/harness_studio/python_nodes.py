@@ -29,7 +29,7 @@ def compile_script(source):
     return code
 
 
-def editable_script(function, *, component=False, branching=False):
+def editable_script(function, *, component=False, branching=False, request=False):
     def global_names(code):
         names = set(code.co_names)
         for constant in code.co_consts:
@@ -49,20 +49,27 @@ def editable_script(function, *, component=False, branching=False):
     else:
         implementation = dedent(inspect.getsource(function)).rstrip()
         if name == "run":
-            implementation += "\n\noperation = run"
+            if component and not branching and not request:
+                return f"{imports}{implementation}\n"
             name = "operation"
-    arguments = "value, component_settings(value)" if component else "value"
+            implementation = implementation.replace("def run(", "def operation(", 1)
+    arguments = "value, settings" if component else "value"
     call = f"{name}({arguments})"
-    result = (f"    port, result = {call}\n    return {{\"port\": port, \"value\": result}}"
-              if branching else f"    return {call}")
-    return f"{imports}{implementation}\n\ndef run(value):\n{result}\n"
+    if branching:
+        result = f"    port, result = {call}\n    return {{\"port\": port, \"value\": result}}"
+    elif request:
+        result = f"    return request({call})"
+    else:
+        result = f"    return {call}"
+    return f"{imports}{implementation}\n\ndef run({arguments}):\n{result}\n"
 
 
-def run_script(source, value, workspace=None, *, component=None):
+def run_script(source, value, workspace=None, *, component=None, settings=None):
     try:
         result = subprocess.run(
             [sys.executable, str(Path(__file__).resolve())],
-            input=json.dumps({"source": source, "value": value, "component": component}, ensure_ascii=True),
+            input=json.dumps({"source": source, "value": value, "component": component, "settings": settings},
+                             ensure_ascii=True),
             encoding="utf-8", capture_output=True, cwd=workspace, timeout=30,
         )
     except subprocess.TimeoutExpired as exc:
@@ -80,24 +87,42 @@ class ContinueWith:
         self.value = value
 
 
+class Request:
+    def __init__(self, value):
+        self.value = value
+
+
 def worker():
-    request = json.load(sys.stdin)
+    payload = json.load(sys.stdin)
     sys.path.insert(0, str(Path.cwd()))
     try:
-        namespace = {"continue_with": ContinueWith, "__name__": "__studio_node__"}
-        if config := request.get("component"):
-            def component_settings(value):
+        def component_settings(value):
+            if config := payload.get("component"):
                 from harness_studio.components import resolve
                 from harness_studio.store import KERNEL
 
                 return resolve(config, KERNEL.known, argument=value)[1]
+            return payload.get("settings") or {}
 
-            namespace["component_settings"] = component_settings
+        namespace = {"continue_with": ContinueWith, "request": Request,
+                     "component_settings": component_settings, "__name__": "__studio_node__"}
         with redirect_stdout(sys.stderr):
-            exec(compile_script(request["source"]), namespace)
-            value = namespace["run"](request["value"])
-        answer = ({"mode": "continue", "value": value.value} if isinstance(value, ContinueWith)
-                  else {"mode": "output", "value": value})
+            exec(compile_script(payload["source"]), namespace)
+            run, value = namespace["run"], payload["value"]
+            params = list(inspect.signature(run).parameters.values())
+            if len(params) > 1 and params[1].name == "settings" and params[1].kind in (
+                    inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                value = run(value, component_settings(value))
+            elif len(params) > 1 and params[1].name == "settings" and params[1].kind == inspect.Parameter.KEYWORD_ONLY:
+                value = run(value, settings=component_settings(value))
+            else:
+                value = run(value)
+        if isinstance(value, ContinueWith):
+            answer = {"mode": "continue", "value": value.value}
+        elif isinstance(value, Request):
+            answer = {"mode": "request", "value": value.value}
+        else:
+            answer = {"mode": "output", "value": value}
         reply = json.dumps({"answer": answer}, ensure_ascii=True, allow_nan=False)
     except BaseException as exc:
         frames = [frame for frame in traceback.extract_tb(exc.__traceback__) if frame.filename == SCRIPT_FILE]

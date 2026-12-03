@@ -20,16 +20,13 @@ from little_agent.tools import DelegateTaskTool, DelegateTasksTool, default_tool
 
 from .chat_types import STUDIO_TOOLS, unknown_command
 from .kernel import Error
+from .model_config import model_config
 
 
-def studio_config(workspace, connection=None):
-    base_url = os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "http://127.0.0.1:8080/v1"
-    api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "local"
-    if connection is not None:
-        base_url, api_key = connection["base_url"], connection["api_key"]
-    return replace(AgentConfig.from_env(workspace),
-                   model=os.getenv("LLM_MODEL") or os.getenv("LITTLE_AGENT_MODEL") or "local-model",
-                   openai_base_url=base_url, openai_api_key=api_key,
+def studio_config(workspace):
+    config = model_config()
+    return replace(AgentConfig.from_env(workspace, read_dotenv=False),
+                   model=config.model, openai_base_url=config.base_url, openai_api_key=config.api_key,
                    enable_logging=os.getenv("LITTLE_AGENT_ENABLE_LOGGING", "").lower() in {"1", "true", "yes", "on"})
 
 

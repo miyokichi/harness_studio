@@ -96,6 +96,11 @@ class StudioTests(unittest.TestCase):
         answer = run_script(branch, "本文", component={"component": "IfElse", "settings": settings})
         self.assertEqual(answer["value"], {"port": "true_result", "value": "本文"})
 
+        legacy = 'def run(value):\n    return {"text": component_settings(value)["template"]}\n'
+        answer = run_script(legacy, {"template": "保存済み"},
+                            component={"component": "PromptTemplate", "parameter_bindings": {"template": ["template"]}})
+        self.assertEqual(answer["value"], {"text": "保存済み"})
+
     def test_component_reads_connected_parameters_and_restores_manual_values(self):
         prompt = dict(component("PromptTemplate", settings={"template": "手入力 {name}", "system": "manual"},
                                 next="end"),
@@ -372,6 +377,48 @@ with patch("harness_studio.app.ThreadingHTTPServer.serve_forever", check_standal
         self.assertEqual(finished["state"]["value"], "続ける")
         self.assertEqual(self.store.replay(run["id"])["value"], "続ける")
 
+    def test_confirmation_card_uses_settings_and_can_resume_after_restart(self):
+        ask = component("HumanConfirmation", settings={"actions": ["実行", "中断"]}, next="end")
+        doc = {"main": "main", "graphs": {"main": graph("Text", "Text", ask=ask, end=node("Return"))}}
+        for script in (None, editable_script(COMPONENTS["HumanConfirmation"].run, component=True, request=True)):
+            with self.subTest(script=bool(script)):
+                if script:
+                    ask["python"] = script.replace("return request(operation(value, settings))",
+                                                   'return request(dict(operation(value, settings), text="要確認 " + settings["text"]))')
+                    ask["settings"]["text"] = "手入力"
+                    ask["parameter_bindings"] = {"text": []}
+                run = self.store.start(doc, "続けますか？", {})
+                pending = run["state"]["pending"]
+                self.assertEqual(pending["op"], "HumanInput")
+                expected_text = "要確認 続けますか？" if script else "続けますか？"
+                self.assertEqual(pending["input"], {"text": expected_text, "actions": ["実行", "中断"]})
+                restarted = Store(self.path)
+                with self.assertRaises(Error):
+                    restarted.resume(run["id"], pending["step"], "別の回答")
+                result = restarted.resume(run["id"], pending["step"], "実行")
+                self.assertEqual(result["state"]["value"], "実行")
+                replay = restarted.replay(run["id"])
+                self.assertEqual((replay["value"], replay["events"]), ("実行", 2 if script else 1))
+
+    def test_python_request_runs_the_cards_declared_effect(self):
+        llm = component("LLM", next="end")
+        llm["python"] = 'def run(value, settings):\n    return request(value.upper())\n'
+        doc = {"main": "main", "graphs": {"main": graph("Text", "Text", llm=llm, end=node("Return"))}}
+        with self.assertRaisesRegex(Error, "未処理の要求: LLM"):
+            KERNEL.validate(doc, permitted=())
+        adapter = Mock(return_value="模型の応答")
+        store = Store(self.path, adapter)
+        run = store.start(doc, "hello", {})
+        self.assertEqual(run["state"]["value"], "模型の応答")
+        self.assertEqual(adapter.call_args.args[:2], ("LLM", "HELLO"))
+        self.assertEqual(store.replay(run["id"])["value"], "模型の応答")
+        self.assertEqual(adapter.call_count, 1)
+
+        llm["python"] = 'def run(value, settings):\n    return request({"untyped": value})\n'
+        invalid = store.start(doc, "hello", {})
+        self.assertIn("LLM の要求には Text 型", invalid["state"]["error"])
+        self.assertEqual(adapter.call_count, 1)
+
     def test_each_row_can_resume_and_replay_in_order(self):
         doc = {"main": "loop", "graphs": {
             "loop": graph("Table", "Table", rows=node("ForEach", "row", next="end"), end=node("Return")),
@@ -387,6 +434,39 @@ with patch("harness_studio.app.ThreadingHTTPServer.serve_forever", check_standal
             run = Store(self.path).resume(run["id"], pending["step"], "ok")
         rows = self.store.replay(run["id"])["value"]
         self.assertEqual([(r["question"]["text"], r["reply"]) for r in rows], [("A", "ok"), ("B", "ok")])
+
+    def test_each_row_can_run_a_python_function_with_card_settings(self):
+        rows = dict(node("ForEach", next="end"),
+                    row_python='def run(row, settings):\n    return dict(row, total=row["price"] * settings["factor"])\n',
+                    row_settings={"factor": 2})
+        doc = {"main": "loop", "graphs": {
+            "loop": graph("Table", "Table", rows=rows, end=node("Return"))}}
+        empty = self.store.start(doc, [], {})["state"]
+        self.assertEqual((empty["value"], empty["events"]), ([], []))
+
+        values = [{"price": 7}, {"price": 3}]
+        run = self.store.start(doc, values, {})
+        expected = [{"price": 7, "total": 14}, {"price": 3, "total": 6}]
+        self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+        self.assertEqual(run["state"]["value"], expected)
+        self.assertEqual([(e["graph"], e["node"], e["input"]) for e in run["state"]["events"]],
+                         [("loop", "rows", row) for row in values])
+        with patch.object(KERNEL, "run_python", side_effect=AssertionError("Executed during replay")):
+            self.assertEqual(Store(self.path).replay(run["id"])["value"], expected)
+
+    def test_python_row_code_is_validated_and_prohibited_in_input_plans(self):
+        rows = dict(node("ForEach", next="end"),
+                    row_python='def run(row, settings):\n    return row["price"]\n')
+        doc = {"main": "loop", "graphs": {
+            "loop": graph("Table", "Table", rows=rows, end=node("Return"))}}
+        with self.assertRaisesRegex(Error, "データとして受け取った手順"):
+            KERNEL.validate(doc, allow_python=False)
+        with self.assertRaisesRegex(Error, "JSON オブジェクト"):
+            rows["row_settings"] = []
+            KERNEL.validate(doc)
+        rows.pop("row_settings")
+        run = self.store.start(doc, [{"price": 7}], {})
+        self.assertIn("JSON 型の値", run["state"]["error"])
 
     def test_upgrade_layout_graphs_preserves_custom_instructions(self):
         self.doc["graphs"].update(model_policies(components=False))
