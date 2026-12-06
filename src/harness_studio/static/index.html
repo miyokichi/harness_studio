@@ -59,7 +59,7 @@
     <div id="history" class="sidebar-list"></div>
   </section>
 </aside>
-<section class="workspace"><div id="projectCanvas"><div class="bar"><div><strong id="title"></strong><small id="sig"></small></div><div class="bar-actions"><button id="add" type="button" aria-controls="cardPanel">＋ ノード</button><button id="toggleProperties" aria-controls="properties" aria-expanded="false">設定・結果</button><button id="exportGraph" hidden>CLI 用に書き出す</button></div></div>
+<section class="workspace"><div id="projectCanvas"><div class="bar"><div><strong id="title"></strong><small id="sig"></small></div><div class="bar-actions"><button id="designGraph" type="button" aria-haspopup="dialog">AIでグラフを作成・編集</button><button id="add" type="button" aria-controls="cardPanel">＋ ノード</button><button id="toggleProperties" aria-controls="properties" aria-expanded="false">設定・結果</button><button id="exportGraph" hidden>CLI 用に書き出す</button></div></div>
 <div id="view" tabindex="0" role="region" aria-label="グラフキャンバス"><div id="boardExtent"><div id="board"><svg id="wires" aria-hidden="true"></svg><div id="nodes"></div></div></div></div>
 <footer class="canvas-footer">
 <div class="canvas-zoom" role="group" aria-label="キャンバスの表示倍率">
@@ -137,4 +137,24 @@
 </dialog>
 <dialog id="attachmentDialog" aria-labelledby="attachmentTitle"><form id="attachmentForm"><h2 id="attachmentTitle">ファイルを添付</h2><label>作業フォルダからの相対パス<input id="attachmentPath" placeholder="meeting.md" required autofocus></label><small id="workspacePath"></small><div class="actions"><button type="button" data-close>キャンセル</button><button class="primary">添付する</button></div></form></dialog>
 <dialog id="exportDialog" aria-labelledby="exportTitle"><form id="exportForm"><h2 id="exportTitle">テキストを保存</h2><label>作業フォルダからの相対パス<input id="destination" value="answer.md" required autofocus></label><p id="exportError" role="status"></p><div class="actions"><button type="button" data-close>キャンセル</button><button id="exportSubmit" class="primary">新規ファイルとして保存</button></div></form></dialog>
-<script src="/conversation.js"></script><script src="/ui.js"></script></body></html>
+<dialog id="graphDesigner" aria-labelledby="designTitle">
+  <div class="design-header"><h2 id="designTitle">AIでグラフを作成・編集</h2><div class="design-header-actions"><select id="designTarget" aria-label="設計対象"><option value="new">新しいグラフを作成</option><option value="edit" id="designCurrent">開いているグラフを編集</option></select><button type="button" data-close>閉じる</button></div></div>
+  <div class="design-body">
+    <section class="design-draft" aria-labelledby="designName">
+      <div class="design-preview-header"><div><h3 id="designName">新しいグラフ</h3><small id="designTypes"></small></div><button id="designApply" type="button" class="primary" disabled>キャンバスに反映</button></div>
+      <div id="designChanges" hidden></div>
+      <div id="designPreview" tabindex="0" role="region" aria-label="下書きのプレビュー"><div id="designBoard"></div></div>
+      <details id="designCardSettings" hidden><summary id="designCardName">カードの設定</summary><pre id="designCardContent"></pre></details>
+    </section>
+    <section class="design-chat" aria-label="グラフ作成チャット">
+      <div id="designMessages" role="log" aria-label="設計のやり取り"></div>
+      <p id="designStatus" role="status"></p>
+      <form id="designForm">
+        <label for="designInput">グラフへの指示</label>
+        <textarea id="designInput" rows="3" placeholder="例：問い合わせを分類して、要確認なら人に確認する"></textarea>
+        <div class="design-actions"><button id="designSend" class="primary" type="submit" disabled>送信</button></div>
+      </form>
+    </section>
+  </div>
+</dialog>
+<script src="/conversation.js"></script><script src="/graph-designer.js"></script><script src="/ui.js"></script></body></html>

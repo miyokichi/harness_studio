@@ -236,6 +236,70 @@ def check_standalone(server):
         registered = {tool["name"] for group in api("tool-library") for tool in group["tools"]}
         assert {"create_skill", "update_workspace_memory"} <= registered
 
+        proposal = {"title": "確認フロー", "in": "Text", "out": "Text", "entry": "branch", "nodes": [
+            {"id": "branch", "card": "IfElse", "settings": {"operator": "contains", "match": "要確認"},
+             "edges": {"true_result": "ask", "false_result": "end"}},
+            {"id": "ask", "card": "HumanConfirmation", "edges": {"next": "end"}},
+            {"id": "end", "card": "Return"},
+        ]}
+        incomplete = dict(proposal, nodes=[dict(proposal["nodes"][0], edges={"true_result": "ask"}), *proposal["nodes"][1:]])
+        revised = dict(proposal, nodes=[proposal["nodes"][0],
+            dict(proposal["nodes"][1], settings={"actions": ["承認", "差し戻し"]}), proposal["nodes"][2]])
+        messages = [{"role": "user", "content": "要確認なら人に確認するグラフを作って"}]
+        prior_runs = api("runs")
+        with patch("harness_studio.agent.runtime.studio_model_client") as model_factory:
+            complete = model_factory.return_value.complete
+            complete.side_effect = [{"content": json.dumps({"message": label, "draft": draft})} for label, draft in
+                [("不足のある案", incomplete), ("確認フローを作成", proposal), ("確認の選択肢を変更", revised)]]
+            draft = api("design-graph?project=2", {"messages": messages})
+            assert complete.call_count == 2, complete.call_args_list
+            assert "出力端子の配線" in complete.call_args.args[1][-1].content
+            assert complete.call_args.args[2].names() == []
+            messages += [{"role": "assistant", "content": draft["message"]},
+                         {"role": "user", "content": "確認の選択肢を承認と差し戻しにして"}]
+            updated = api("design-graph?project=2", {"messages": messages, "draft": draft["draft"]})
+            assert json.loads(complete.call_args.args[1][-1].content)["current_draft"] == proposal
+        assert api("runs") == prior_runs and api("init?project=2")["doc"] == saved
+        designed = {"main": "generated", "graphs": {"generated": updated["graph"]}}
+        assert api("check?project=2", {"doc": designed}) == {"ok": True}
+        for text, status in (("通常の依頼", "done"), ("要確認の依頼", "waiting")):
+            designed_run = api("start?project=2", {"doc": designed, "input": text, "settings": {}})
+            state = designed_run["state"]
+            assert state["status"] == status, state
+        assert state["pending"]["input"]["actions"] == ["承認", "差し戻し"]
+        resumed = api("resume", {"id": designed_run["id"], "step": state["pending"]["step"], "answer": "承認"})
+        assert resumed["state"]["value"] == "承認"
+
+        original = designed["graphs"]["generated"]
+        original["nodes"]["n1"]["python"] = "def run(value):\\n    return continue_with(value)\\n"
+        edit_messages = [{"role": "user", "content": "もう一方の分岐でも確認して"}]
+        first_edit = {"nodes": [{"id": "n1", "edges": {"false_result": "confirm"}},
+                                {"id": "confirm", "card": "HumanConfirmation", "edges": {"next": "n3"}}]}
+        followup_edit = {"title": "共通の確認", "nodes": [
+            {"id": "n1", "edges": {"true_result": "ai_1"}},
+            {"id": "ai_1", "settings": {"actions": ["承認", "停止"]}},
+            {"id": "n2", "remove": True},
+        ]}
+        with patch("harness_studio.agent.runtime.studio_model_client") as model_factory:
+            complete = model_factory.return_value.complete
+            complete.side_effect = [{"content": json.dumps({"message": "変更案", "draft": edit})}
+                                    for edit in (first_edit, followup_edit)]
+            edit = api("design-graph?project=2", {"program": designed, "messages": edit_messages})
+            context = json.loads(complete.call_args.args[1][-1].content)["current_graph"]
+            assert context["nodes"]["n1"]["has_python"] and "python" not in context["nodes"]["n1"]
+            assert edit["changes"]["added"] == ["ai_1"] and edit["changes"]["changed"] == ["n1"]
+            edit_messages += [{"role": "assistant", "content": edit["message"]},
+                              {"role": "user", "content": "確認カードを共通にして選択肢を変更して"}]
+            edited = api("design-graph?project=2", {"program": designed, "messages": edit_messages, "draft": edit["draft"]})
+        assert edited["changes"] == {"added": ["ai_1"], "changed": ["n1"], "removed": ["n2"], "title": True, "entry": False}
+        edited_graph = edited["graph"]
+        assert edited_graph["nodes"]["n1"]["edges"] == {"true_result": "ai_1", "false_result": "ai_1"}
+        assert edited_graph["nodes"]["n1"]["xy"] == original["nodes"]["n1"]["xy"]
+        assert edited_graph["nodes"]["n1"]["python"] == original["nodes"]["n1"]["python"]
+        assert edited_graph["nodes"]["n3"] == original["nodes"]["n3"]
+        assert set(edited["positions"]) == set(edited_graph["nodes"])
+        assert api("check?project=2", {"doc": {"main": "generated", "graphs": {"generated": edited_graph}}}) == {"ok": True}
+
         for title in ("  ", 123):
             try:
                 api("projects", {"title": title})

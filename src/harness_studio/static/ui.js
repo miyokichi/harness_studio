@@ -124,7 +124,7 @@ function typeDescription(type){
 const say = (msg, error=false) => { $("status").textContent=msg; $("status").className=error?"err":""; };
 async function api(path, data) {
   const project = meta?.project ?? requestedProject;
-  const query = project !== null && ["init","save","check","start"].includes(path)
+  const query = project !== null && ["init","save","check","start","design-graph"].includes(path)
     ? "?project="+encodeURIComponent(project) : "";
   const res=await fetch("/api/"+path+query, data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
   const result=await res.json(); if(!res.ok) throw Error(result.error); return result;
@@ -2368,6 +2368,10 @@ async function init(){
   $("workspacePath").textContent=meta.workspace;
   $("input").oninput=()=>inputDrafts.set(current,$("input").value);
   conversation=new ConversationPanel();
+  if(doc){
+    const designer=new GraphDesigner();
+    $("designGraph").onclick=()=>designer.open();
+  }
   for(const button of document.querySelectorAll("[data-close]"))button.onclick=()=>button.closest("dialog").close();
   $("exportForm").onsubmit=async event=>{
     event.preventDefault();

@@ -337,6 +337,7 @@ class App(BaseHTTPRequestHandler):
                 return self.json({"error":str(exc)},404)
         files = {"/": ("index.html", "text/html"), "/editor": ("index.html", "text/html"),
                  "/ui.js": ("ui.js", "application/javascript"), "/conversation.js": ("conversation.js", "application/javascript"),
+                 "/graph-designer.js": ("graph-designer.js", "application/javascript"),
                  "/style.css": ("style.css", "text/css")}
         if path not in files:
             return self.json({"error":"not found"},404)
@@ -374,6 +375,22 @@ class App(BaseHTTPRequestHandler):
                 result = tool_nodes(data["graphs"], data["tool"])
             elif path == "/api/agent-node":
                 result = agent_nodes(data["graphs"])
+            elif path == "/api/design-graph":
+                from .agent.runtime import studio_config, studio_model_client
+                from .graph_designer import design_edit, design_graph
+
+                with store.transaction() as db:
+                    self.project_id(db)
+                config = studio_config(self.server.workspace.root)
+                try:
+                    client = studio_model_client(config, "local")
+                    if data.get("program") is None:
+                        result = design_graph(client, config.model, data.get("messages"), data.get("draft"))
+                    else:
+                        result = design_edit(client, config.model, data.get("messages"), data["program"],
+                                             data.get("draft"), data.get("labels"))
+                except RuntimeError as exc:
+                    raise Error(f"グラフ作成用のLLMに接続できません。{exc}") from exc
             elif path == "/api/projects":
                 return self.json(self.create_project(data.get("title")), 201)
             elif path == "/api/projects/delete":
