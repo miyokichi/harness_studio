@@ -51,7 +51,8 @@ def run_conversation(run):
                     if event["op"] in ("AgentCommand", "AgentBuiltinCommand") and event["answer"].get("control")), {})
     usage = {key: conversation.get("previous_usage", {}).get(key, 0) for key in USAGE_FIELDS}
     for event in run["state"]["events"]:
-        if event["op"] == "AgentModel" and (measured := event["answer"].get("usage")):
+        field = {"AgentModel": "usage", "AgentSelectSkills": "skill_selection_usage"}.get(event["op"])
+        if field and (measured := event["answer"].get(field)):
             for key in USAGE_FIELDS[:-1]:
                 usage[key] += measured[key]
             if measured["estimated"]:

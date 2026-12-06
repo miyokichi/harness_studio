@@ -173,7 +173,7 @@ class StudioTests(unittest.TestCase):
         self.assertIn("データとして受け取った手順", run["state"]["error"])
         self.assertEqual(run["state"]["events"], [])
 
-    def test_studio_without_little_agent(self):
+    def test_studio_and_agent_cards_without_external_package(self):
         root = Path(self.tmp.name)
         source = Path(__file__).resolve().parents[1] / "src" / "harness_studio"
         copytree(source, root / source.name, ignore=ignore_patterns("__pycache__"))
@@ -212,12 +212,13 @@ def check_standalone(server):
         with urlopen(base, timeout=3) as response:
             assert response.geturl() == base
             assert b'id="view"' in response.read()
-        harness = api("init")
-        assert harness["agent_available"] is False
-        run = api("start", {"doc": harness["doc"], "input": harness["sample"], "settings": {}})
+        chat = api("init")
+        assert chat["project"] == 2 and chat["projects"] == {"2": "little-agent"}
+        harness = api("init?project=1")
+        assert harness["project"] == 1 and harness["projects"]["1"] == "PPT レイアウト"
+        run = api("start?project=1", {"doc": harness["doc"], "input": harness["sample"], "settings": {}})
         assert run["state"]["value"]["tag"] == "accepted", run["state"]
         assert api("replay", {"id": run["id"]})["value"] == run["state"]["value"]
-        chat = api("init?project=2")
         assert chat["doc"]["graphs"]["chat"]["view"]["kind"] == "conversation"
         chat["doc"]["agent"]["instructions"] = "Updated instructions"
         chat["doc"]["graphs"]["chat"].pop("view")
@@ -226,6 +227,14 @@ def check_standalone(server):
         assert saved["graphs"]["chat"]["view"]["kind"] == "conversation"
         assert api("check?project=2", {"doc": saved}) == {"ok": True}
         assert api("export-graph", {"doc": saved})["agent"]["instructions"] == "Updated instructions"
+        agent_run = api("start?project=2", {"doc": saved, "interaction": {"message": "list workspace"},
+                                           "settings": {"chat_model": "demo"}})
+        assert agent_run["state"]["status"] == "done", agent_run["state"]
+        assert "meeting.md" in agent_run["conversation"]["reply"]
+        assert any(event["op"] == "AgentRunTool" for event in agent_run["state"]["events"])
+        assert api("replay", {"id": agent_run["id"]})["value"] == agent_run["state"]["value"]
+        registered = {tool["name"] for group in api("tool-library") for tool in group["tools"]}
+        assert {"create_skill", "update_workspace_memory"} <= registered
 
         for title in ("  ", 123):
             try:
@@ -271,6 +280,39 @@ def check_standalone(server):
             assert api("run/" + turn["id"])["conversation"] == answer["conversation"]
             assert api("export-text", {"id": turn["id"], "file": "answer.txt"}) == {"file": "answer.txt"}
             assert (Path(harness["workspace"]) / "answer.txt").read_text(encoding="utf-8") == "Split"
+
+        assert api("projects/delete", {"project": two}) == {"project": 2}
+        server.store = Store(server.store.path, server.workspace.effect)
+        loaded = api(f"init?project={two}")
+        assert loaded["project"] == 2 and str(two) not in loaded["projects"]
+        assert api(f"init?project={one}")["doc"] == first["doc"]
+        for path, payload in (
+            ("projects/delete", {}),
+            ("projects/delete", {"project": two}),
+            (f"save?project={two}", {"doc": second["doc"]}),
+            (f"start?project={two}", {"doc": second["doc"], "input": "sample", "settings": {}}),
+        ):
+            try:
+                api(path, payload)
+            except HTTPError as error:
+                assert error.code == 400
+            else:
+                raise AssertionError(f"Accepted an unavailable project at {path}")
+
+        assert api("projects/delete", {"project": 1}) == {"project": 2}
+        assert api("init?project=1")["project"] == 2
+        assert api("projects/delete", {"project": 2}) == {"project": one}
+        assert api("init")["project"] == one
+        archived = api("run/" + turn["id"])
+        assert archived["project"] == 2 and not archived["project_available"]
+        assert archived["conversation"]["reply"] == "Split"
+        assert api("replay", {"id": agent_run["id"]})["value"] == agent_run["state"]["value"]
+        assert api("projects/delete", {"project": one}) == {"project": None}
+        empty = api("init")
+        assert empty["doc"] is None and empty["project"] is None and not empty["projects"]
+        new = api("projects", {"title": "Fresh design"})["project"]
+        assert new > two
+        assert api("init")["projects"] == {str(new): "Fresh design"}
         assert "little_agent" not in sys.modules
     finally:
         server.shutdown()

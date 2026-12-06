@@ -9,23 +9,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 from unittest.mock import Mock, patch
 
-from harness_studio.examples import chain, node
+from harness_studio.agent.graphs import chat_graph, open_chat_graph, tool_nodes
+from harness_studio.agent.workspace import Workspace
 from harness_studio.app import App
-from harness_studio.chat_graph import chat_graph, open_chat_graph, tool_nodes
+from harness_studio.examples import chain, node
 from harness_studio.execution_views import TURN_VIEW, conversation_input, run_conversation
-from harness_studio.local_chat import Workspace
 from harness_studio.model_config import LLM_ENV_NAMES, load_llm_env, model_config
 from harness_studio.store import Store
-from little_agent.agent import Agent
-from little_agent.a2a.client import A2AClient
-from little_agent.config import AgentConfig
-from little_agent.graph import ChatGraph
-from little_agent.mcp.client import McpClient
-from little_agent.mcp.manager import shutdown_shared
-from little_agent.mcp.transport import HttpTransport
-from little_agent.session import ChatSession
-from little_agent.skills.loader import SkillLoader
-from little_agent.tools import ListDirTool, ToolRegistry, ToolResult, default_tools
+from harness_studio.agent.backend import Agent
+from harness_studio.agent.a2a.client import A2AClient
+from harness_studio.agent.config import AgentConfig, builtin_skills_dir
+from harness_studio.agent.graph_runner import ChatGraph
+from harness_studio.agent.mcp.client import McpClient
+from harness_studio.agent.mcp.manager import shutdown_shared
+from harness_studio.agent.mcp.transport import HttpTransport
+from harness_studio.agent.session import ChatSession
+from harness_studio.agent.skills.loader import SkillLoader
+from harness_studio.agent.tools import ListDirTool, ToolRegistry, ToolResult, default_tools
 
 
 class ChatTests(unittest.TestCase):
@@ -72,13 +72,14 @@ class ChatTests(unittest.TestCase):
             self.assertIn("回答は箇条書きで。", messages[0].content)
             self.assertEqual(tools.names(), ["read_file"])
             return {"tool_calls": calls}
-        with patch("little_agent.llm.LocalRuleClient.complete", side_effect=model_step):
+        with patch("harness_studio.agent.llm.LocalRuleClient.complete", side_effect=model_step):
             run = self.store.start(doc, {"message": "一覧"}, self.settings)
         events = run["state"]["events"]
-        tool_events = [e for e in events if e["op"] == "AgentTool"]
-        self.assertEqual([e["op"] for e in events if e["op"] in ("AgentToolGate", "AgentTool")],
-                         ["AgentToolGate", "AgentTool"] * 2)
-        self.assertIn("Unknown tool", tool_events[0]["answer"]["value"]["messages"][-1]["content"])
+        tool_events = [e for e in events if e["op"] == "AgentRunTool"]
+        stages = ["AgentToolGate", "AgentRunTool", "AgentRecordTool"]
+        self.assertEqual([e["op"] for e in events if e["op"] in [*stages, "AgentCheckBudget"]],
+                         stages * 2 + ["AgentCheckBudget"])
+        self.assertIn("Unknown tool", tool_events[0]["answer"]["text"])
         self.assertEqual(tool_events[1]["input"]["calls"], calls[1:])
         self.assertEqual(run["state"]["value"], "Stopped after 1 tool step(s).")
         self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
@@ -102,6 +103,8 @@ class ChatTests(unittest.TestCase):
 
         def complete(model, messages, tools):
             replies.append(tools.names())
+            if "Skill catalog:" in messages[0].content:
+                return {"content": '["sample"]'}
             if not tools.names():
                 self.assertEqual([(m.role, m.content) for m in messages], [("user", "subgraph prompt")])
                 return {"content": "subgraph result"}
@@ -122,11 +125,11 @@ class ChatTests(unittest.TestCase):
             return {"content": "final answer"}
 
         env = {"LITTLE_AGENT_SKILL_LIBRARY_DIR": str(library), "LITTLE_AGENT_REQUIRE_CONFIRMATION": "false"}
-        with patch.dict(os.environ, env), patch("little_agent.llm.OpenAICompatibleChatClient.complete", side_effect=complete):
+        with patch.dict(os.environ, env), patch("harness_studio.agent.llm.OpenAICompatibleChatClient.complete", side_effect=complete):
             run = self.store.start(doc, "sample task", dict(self.settings, chat_model="local"))
         self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
         self.assertEqual(run["state"]["value"], "final answer")
-        self.assertEqual(replies, [["graph_selected", "list_dir"], [], ["graph_selected", "list_dir"]])
+        self.assertEqual(replies, [[], ["graph_selected", "list_dir"], [], ["graph_selected", "list_dir"]])
         self.assertIn(["selected", "n0"], run["state"]["trace"])
         self.assertNotIn(["hidden", "n0"], run["state"]["trace"])
         self.assertEqual(self.store.replay(run["id"])["value"], "final answer")
@@ -160,10 +163,10 @@ class ChatTests(unittest.TestCase):
             self.assertNotIn("Card instructions", second[0])
             self.assertEqual(second[1], ["graph_workspace_lookup", "list_dir"])
 
-        with patch("little_agent.llm.LocalRuleClient.complete", side_effect=complete):
+        with patch("harness_studio.agent.llm.LocalRuleClient.complete", side_effect=complete):
             run = self.store.start(doc, {"message": "test"}, self.settings)
         self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
-        self.assertEqual([event["answer"]["tag"] for event in run["state"]["events"] if event["op"] == "AgentTool"],
+        self.assertEqual([event["answer"]["tag"] for event in run["state"]["events"] if event["op"] == "AgentCheckBudget"],
                          ["limit"])
         assert_scopes()
         self.assertEqual(self.store.replay(run["id"])["value"], "finished")
@@ -178,13 +181,110 @@ class ChatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"workflow/n0"):
             ChatGraph(doc)
 
+    def test_context_cards_control_skill_and_memory_reads(self):
+        doc = dict(chat_graph(), main="little_agent")
+        doc["agent"].update(profile="default", memory=True, model="test-model", mcp_servers=[],
+                            skills=["sample", "excluded", "unselected"])
+        library = self.root / "skills"
+        sample = ('---\nname: Sample Skill\ndescription: Summarize meeting notes.\n---\n'
+                  '## Models\n- test-model\n\n## Instructions\nSkill context example\n\n## Example\nExample text.\n')
+        for name, raw in {
+            "sample": sample,
+            "excluded": "# Incompatible\n\n## Models\n- another-model\n\n## Instructions\nIncompatible body",
+            "unselected": "# Other Skill\n\n## Description\nFormat a table.\n\n## Instructions\nUnselected body",
+        }.items():
+            path = library / name / "SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(raw, encoding="utf-8")
+        turn = {"message": "Do that again", "history": [{"role": "user", "content": "Summarize the meeting notes."}]}
+        settings = dict(self.settings, chat_model="local")
+
+        def select_and_answer(model, messages, tools):
+            self.assertEqual(model, "test-model")
+            system = messages[0].content
+            if "Skill catalog:" in system:
+                self.assertIn("Sample Skill", system)
+                self.assertIn("Summarize meeting notes.", system)
+                self.assertIn("Other Skill", system)
+                self.assertNotIn("Incompatible", system)
+                self.assertNotIn("Skill context example", system)
+                self.assertNotIn("Unselected body", system)
+                self.assertEqual(messages[1].content, "Summarize the meeting notes.")
+                self.assertEqual(tools.names(), [])
+                return {"content": '["sample"]'}
+            return {"content": "answer"}
+
+        with (patch.dict(os.environ, {"LITTLE_AGENT_SKILL_LIBRARY_DIR": str(library),
+                                      "LITTLE_AGENT_AUTO_LEARNING": "false"}),
+              patch("harness_studio.agent.memory.store.FileMemoryStore.sections",
+                    return_value=[("Memory", "Memory context example")]) as sections,
+              patch("harness_studio.agent.llm.OpenAICompatibleChatClient.complete",
+                    side_effect=select_and_answer) as complete):
+            run = self.store.start(doc, turn, settings)
+            self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+            system = complete.call_args.args[1][0].content
+            self.assertIn(sample.rstrip(), system)
+            self.assertNotIn("Unselected body", system)
+            self.assertIn("Memory context example", system)
+            self.assertEqual(complete.call_count, 2)
+            sections.assert_called_once()
+            self.assertEqual(self.store.replay(run["id"])["value"], "answer")
+            self.assertEqual(complete.call_count, 2)
+
+            complete.side_effect = None
+            complete.return_value = {"content": '["excluded"]'}
+            bad = self.store.start(doc, turn, settings)["state"]
+            self.assertEqual(bad["status"], "error")
+            self.assertEqual(bad["pending"]["op"], "AgentSelectSkills")
+
+            nodes = doc["graphs"]["little_agent"]["nodes"]
+            nodes["preview"]["edges"]["model"] = "prepare"
+            complete.reset_mock()
+            complete.return_value = {"content": "answer"}
+            sections.reset_mock()
+            run = self.store.start(doc, turn, settings)
+            self.assertEqual(run["state"]["value"], "answer")
+            self.assertNotIn("Skill context example", complete.call_args.args[1][0].content)
+            self.assertNotIn("Memory context example", complete.call_args.args[1][0].content)
+            complete.assert_called_once()
+            sections.assert_not_called()
+
+    def test_tool_result_can_be_returned_without_another_model_call(self):
+        doc = chat_graph()
+        nodes = doc["graphs"]["little_agent"]["nodes"]
+        nodes["budget"]["edges"]["model"] = "return_tool_result"
+        nodes["return_tool_result"] = node("Apply", "tool_output", next="end")
+        reply = {"tool_calls": [{"id": "read", "name": "read_file", "arguments": {"path": "メモ.md"}}]}
+        with patch("harness_studio.agent.llm.LocalRuleClient.complete", return_value=reply) as complete:
+            run = self.store.start(doc, {"message": "read the file"}, self.settings)
+        self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+        self.assertIn("決定：ローカル実行", run["state"]["value"])
+        complete.assert_called_once()
+        self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
+
+    def test_only_stock_agent_pipeline_is_upgraded(self):
+        stock = chat_graph(legacy=True)
+        run = self.store.start(stock, {"message": "一覧"}, self.settings)
+        open_chat_graph(stock)
+        self.assertEqual(stock["graphs"]["little_agent"]["nodes"]["prepare"]["ref"], "AgentBuildMessages")
+        self.assertEqual(stock["graphs"]["little_agent"]["nodes"]["skills"]["ref"], "AgentSkillCatalog")
+        self.assertEqual(stock["graphs"]["agent_tool"]["out"], "ToolProgress")
+        self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
+
+        edited = chat_graph(legacy=True)
+        nodes = edited["graphs"]["little_agent"]["nodes"]
+        nodes["prompt"]["settings"]["template"] = "Review this: {message}"
+        open_chat_graph(edited)
+        self.assertEqual(edited["graphs"]["little_agent"]["nodes"]["prepare"]["ref"], "AgentPrepare")
+        self.assertEqual(edited["graphs"]["agent_tool"]["out"], "AfterTool")
+
     def test_agent_card_can_disable_shared_output_schema(self):
         doc = chat_graph()
         doc["agent"]["output_schema"] = {"type": "object"}
         doc["graphs"]["chat"]["nodes"]["agent"]["agent_settings"] = {"output_schema": None}
         answer = {"content": "plain text"}
 
-        with patch("little_agent.llm.LocalRuleClient.complete", return_value=answer):
+        with patch("harness_studio.agent.llm.LocalRuleClient.complete", return_value=answer):
             run = self.store.start(doc, {"message": "test"}, self.settings)
         self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
         self.assertEqual(run["state"]["value"], "plain text")
@@ -207,7 +307,7 @@ class ChatTests(unittest.TestCase):
             seen.append(messages[0].content)
             return {"content": "previous response" if len(seen) == 1 else "finished"}
 
-        with patch("little_agent.llm.LocalRuleClient.complete", side_effect=complete):
+        with patch("harness_studio.agent.llm.LocalRuleClient.complete", side_effect=complete):
             run = self.store.start(doc, {"message": "test"}, self.settings)
         self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
         self.assertIn("shared default", seen[0])
@@ -216,7 +316,7 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(run["state"]["value"], "finished")
 
     def test_dotenv_model_connection_and_card_prompt_and_model(self):
-        from harness_studio.agent_runtime import studio_config, studio_model_client
+        from harness_studio.agent.runtime import studio_config, studio_model_client
 
         requests = []
         token = "test-project-model-key"
@@ -385,6 +485,9 @@ class ChatTests(unittest.TestCase):
                             output_schema={"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}})
 
         def complete(model, messages, tools):
+            if "Skill catalog:" in messages[0].content:
+                self.assertIn("Sample", messages[0].content)
+                return {"content": '["sample"]'}
             self.assertIn("Follow the sample rule", messages[0].content)
             self.assertIn("Workspace fact", messages[0].content)
             self.assertIn("Required output format", messages[0].content)
@@ -398,7 +501,7 @@ class ChatTests(unittest.TestCase):
                "LITTLE_AGENT_REQUIRE_CONFIRMATION": "true", "LITTLE_AGENT_ENABLE_LOGGING": "false",
                "LITTLE_AGENT_GLOBAL_MEMORY_PATH": str(self.root / "global_memory.md"),
                "LITTLE_AGENT_GLOBAL_PROFILE_PATH": str(self.root / "global_profile.md")}
-        with patch.dict(os.environ, env), patch("little_agent.llm.OpenAICompatibleChatClient.complete", side_effect=complete):
+        with patch.dict(os.environ, env), patch("harness_studio.agent.llm.OpenAICompatibleChatClient.complete", side_effect=complete):
             run = self.store.start(doc, {"message": "sample"}, dict(self.settings, chat_model="local"))
             pending = run["state"]["pending"]
             self.assertEqual(pending["op"], "AgentApproveTool")
@@ -429,6 +532,25 @@ class ChatTests(unittest.TestCase):
             allowed = self.store.resume(run["id"], run["state"]["pending"]["step"], "allow")
             self.assertEqual(allowed["state"]["status"], "done")
             self.assertEqual((self.root / "new.txt").read_text(encoding="utf-8"), "ok")
+
+    def test_registered_skill_and_memory_writers_run_as_cards(self):
+        options = {"profile": "default", "profile_tools": True, "skills": ["skill_creator"], "memory": True}
+        env = {"LITTLE_AGENT_SKILL_LIBRARY_DIR": str(builtin_skills_dir()), "LITTLE_AGENT_REQUIRE_CONFIRMATION": "true"}
+        with patch.dict(os.environ, env):
+            skill_doc = dict(tool_nodes({}, "create_skill"), agent=options)
+            run = self.store.start(skill_doc, {"name": "review", "description": "Review drafts."}, self.settings)
+            pending = run["state"]["pending"]
+            self.assertEqual(pending["op"], "AgentApproveTool")
+            skill_file = self.root / "skills" / "review" / "SKILL.md"
+            self.assertFalse(skill_file.exists())
+            approved = self.store.resume(run["id"], pending["step"], "allow")
+            self.assertEqual(approved["state"]["status"], "done", approved["state"])
+            self.assertIn("Review drafts.", skill_file.read_text(encoding="utf-8"))
+
+            memory_doc = dict(tool_nodes({}, "update_workspace_memory"), agent=options)
+            written = self.store.start(memory_doc, {"content": "Workspace memory example"}, self.settings)
+            self.assertEqual(written["state"]["status"], "done", written["state"])
+            self.assertIn("Workspace memory example", (self.root / "memory.md").read_text(encoding="utf-8"))
 
     def test_named_original_tools_reuse_registry_and_approval(self):
         groups = {group["group"]: group["tools"] for group in self.workspace.tool_library()}

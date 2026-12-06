@@ -1,6 +1,4 @@
 """Each reply consumes a durable request and commits the next checkpoint atomically."""
-import hashlib
-from importlib.resources import files
 import json
 import sqlite3
 import uuid
@@ -8,6 +6,7 @@ import time
 from contextlib import contextmanager
 
 from .adapters import dispatch
+from .build_version import BUILD, COMPATIBLE_BUILDS
 from .chat_types import (
     CHAT_EFFECTS, active_agent_card, agent_card_effect_settings, agent_card_graph_tools, agent_options,
 )
@@ -17,14 +16,6 @@ from .model_config import configured_model_server
 from .python_nodes import PYTHON_EFFECT
 
 KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, set(EFFECTS) - {"Judge"}, PORT_BASES)
-PACKAGE = files(__package__)
-RUNTIME_FILES = ("kernel.py", "domain.py", "adapters.py", "store.py", "local_chat.py",
-                 "chat_graph.py", "chat_types.py", "agent_runtime.py", "python_nodes.py", "components.py",
-                 "json_schema.py", "model_config.py", "lean/Contracts.lean")
-CARD_FILES = sorted((file for file in PACKAGE.joinpath("cards").iterdir() if file.name.endswith(".py")),
-                    key=lambda file: file.name)
-BUILD = hashlib.sha256(b"".join(file.read_bytes() for file in
-    [*(PACKAGE.joinpath(name) for name in RUNTIME_FILES), *CARD_FILES])).hexdigest()
 HUMAN_EFFECTS = {"Human", "AgentApproveTool", "HumanInput"}
 
 
@@ -89,7 +80,8 @@ class Store:
             r = self.load(db, rid)
             s, p = r["state"], r["state"].get("pending", {})
             expected = "waiting" if human else "dispatching"
-            if r["build"] != BUILD or s["status"] != expected or p.get("step") != step or (p["op"] in HUMAN_EFFECTS) != human:
+            if (r["build"] not in COMPATIBLE_BUILDS or s["status"] != expected or p.get("step") != step
+                    or (p["op"] in HUMAN_EFFECTS) != human):
                 raise Error("この要求は再開できません（処理済み、または版の不一致）")
             if not human and r.get("claim") != claim:
                 raise Error("外部要求の実行権が更新されました")
@@ -127,7 +119,7 @@ class Store:
                         settings = dict(settings, agent=options)
                     if configured_model_server() or overrides.get("model"):
                         settings = dict(settings, chat_model="local")
-                if p["op"] == "AgentTool":
+                if p["op"] in ("AgentTool", "AgentRunTool"):
                     settings = dict(settings, _approved_tool=self.approved_tool(s["events"]))
                 if p["op"] == "AgentModel":
                     program = s["programs"].get(s["bundle"], r["doc"])
@@ -150,7 +142,7 @@ class Store:
     @staticmethod
     def approved_tool(events):
         for event in reversed(events):
-            if event["op"] in ("AgentTool", "AgentSkipTool"):
+            if event["op"] in ("AgentTool", "AgentSkipTool", "AgentRunTool", "AgentRecordTool"):
                 return None
             if event["op"] == "AgentApproveTool":
                 return event["input"]["calls"][0] if event["answer"]["tag"] == "allow" else None
@@ -162,7 +154,7 @@ class Store:
             s = r["state"]
             pending = s.get("pending", {})
             expired = s["status"] == "dispatching" and time.time() - r.get("claimed_at", 0) > 180
-            if (r["build"] != BUILD or pending.get("step") != step or pending.get("op") in HUMAN_EFFECTS
+            if (r["build"] not in COMPATIBLE_BUILDS or pending.get("step") != step or pending.get("op") in HUMAN_EFFECTS
                     or not (s["status"] in ("waiting", "error") or expired)):
                 raise Error("再送できません。通信処理中の場合は3分後に確認してください")
             s.update(status="waiting")
@@ -186,7 +178,7 @@ class Store:
 
     def replay(self, rid):
         old = self.get(rid)
-        if old["build"] != BUILD or old["state"]["status"] != "done":
+        if old["build"] not in COMPATIBLE_BUILDS or old["state"]["status"] != "done":
             raise Error("完了済みで、同じランタイム版の実行を選んでください")
         doc = old["doc"]
         s = KERNEL.initial(doc, old["input"])

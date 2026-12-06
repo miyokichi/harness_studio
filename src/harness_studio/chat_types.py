@@ -13,14 +13,23 @@ AGENT_SYSTEM_TEMPLATE = (
 CHAT_EFFECTS = {"ReadAttachment": ("Turn", "AttachedTurn"),
                 "ReadFileText": ("Text", "Text"),
                 "AgentSkills": ("Turn", "Turn"),
+                "AgentSkillCatalog": ("Turn", "Turn"),
+                "AgentSkillPrompt": ("Turn", "Turn"),
+                "AgentSelectSkills": ("Turn", "Turn"),
+                "AgentLoadSkills": ("Turn", "Turn"),
                 "AgentRecall": ("Turn", "Turn"),
                 "AgentPrepare": ("Turn", "AgentStart"),
+                "AgentPreview": ("Turn", "AgentInput"),
+                "AgentBuildMessages": ("Turn", "AgentState"),
                 "AgentModel": ("AgentState", "AgentReply"),
                 "AgentToolGate": ("ToolQueue", "ToolGate"),
                 "AgentApproveTool": ("ToolQueue", "ToolApproval"),
                 "AgentTool": ("ToolQueue", "AfterTool"),
                 "AgentSkipTool": ("ToolQueue", "AfterTool"),
                 "AgentNodeResult": ("ToolQueue*Text", "AfterTool"),
+                "AgentRunTool": ("ToolQueue", "ToolResult"),
+                "AgentRecordTool": ("ToolQueue*ToolResult", "ToolProgress"),
+                "AgentCheckBudget": ("AgentState", "AgentBudget"),
                 "AgentValidate": ("Text", "Text"),
                 "AgentRemember": ("Turn*Text", "Text"),
                 "AgentToolCatalog": ("Text", "Text"),
@@ -149,6 +158,20 @@ def tool_queue(value):
 def tool_request(value):
     return (isinstance(value, dict) and isinstance(value.get("name"), str) and bool(value["name"].strip())
             and isinstance(value.get("arguments"), dict))
+
+
+def tool_result(value):
+    return (isinstance(value, dict) and isinstance(value.get("text"), str)
+            and isinstance(value.get("images"), list) and all(isinstance(uri, str) for uri in value["images"]))
+
+
+def skipped_tool(queue):
+    return {"text": f"[{queue['calls'][0]['name']}]\nCancelled by user.", "images": []}
+
+
+def node_tool_result(pair):
+    queue, text = pair
+    return [queue, {"text": text, "images": []}]
 
 
 def start_tool(value):

@@ -65,14 +65,15 @@ def fixed(draft):
 
 # Nominal types have JSON validators. Sums and products are checked recursively.
 from .chat_types import (CHAT_EFFECTS, agent_state, chat_input, command_call, escape_slash, graph_call,
-                         make_graph_call, parse_slash, route_tool, start_tool, tool_output, tool_queue,
-                         tool_request, unknown_command)
+                         make_graph_call, node_tool_result, parse_slash, route_tool, skipped_tool, start_tool,
+                         tool_output, tool_queue, tool_request, tool_result, unknown_command)
 
 TYPES = {"AgentState": agent_state, "ToolQueue": tool_queue, "ToolRequest": tool_request, "ToolArguments": COMPONENT_TYPES["JSON"],
          "Turn": chat_input, "AttachedTurn": lambda v: chat_input(v) and isinstance(v.get("attachment"), str), "Draft": valid_draft, "Checked": lambda d: valid_draft(d) and fits(d),
          "Text": lambda s: isinstance(s, str), "Decision": lambda s: s in CHOICES, "CommandCall": command_call,
-         "GraphCall": graph_call, **COMPONENT_TYPES}
+         "GraphCall": graph_call, "ToolResult": tool_result, **COMPONENT_TYPES}
 SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
+        "AgentInput": {"model": "Turn", "preview": "Text"},
         "AgentReply": {"tools": "ToolQueue", "answer": "Text"},
         "ToolGate": {"ready": "ToolQueue", "confirm": "ToolQueue"},
         "ToolApproval": {"allow": "ToolQueue", "deny": "ToolQueue"},
@@ -80,6 +81,8 @@ SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
         "CommandMode": {"enabled": "Turn", "disabled": "Turn"},
         "CustomCommand": {"found": "CommandReply", "missing": "CommandCall"},
         "AfterTool": {"model": "AgentState", "more": "ToolQueue", "limit": "Text"},
+        "ToolProgress": {"more": "ToolQueue", "complete": "AgentState"},
+        "AgentBudget": {"model": "AgentState", "limit": "Text"},
         "ToolRoute": {"native": "ToolQueue", "graph": "ToolQueue", "invalid": "ToolQueue"},
         "Review": {"ok": "Checked", "invalid": "Draft"},
         "Parsed": {"valid": "Decision", "invalid": "Draft"},
@@ -88,12 +91,14 @@ SUMS = {"AgentStart": {"model": "AgentState", "preview": "Text"},
 
 # Guaranteed representations. Edges may pass these values to a more general input.
 PORT_BASES = {t: ("JSON",) for t in (
-    "Draft", "Turn", "AgentState", "ToolQueue", "ToolRequest", "CommandCall", "GraphCall", "LoopState", "LoopItem", "Message", *SUMS)}
+    "Draft", "Turn", "AgentState", "ToolQueue", "ToolRequest", "ToolResult", "CommandCall", "GraphCall", "LoopState", "LoopItem", "Message", *SUMS)}
 PORT_BASES.update(Decision=("Text",), Checked=("Draft", "JSON"), Question=("Message", "JSON"))
 
 OPS = {
     "start_tool": ("ToolRequest", "ToolQueue", start_tool),
     "tool_output": ("AgentState", "Text", tool_output),
+    "skipped_tool": ("ToolQueue", "ToolResult", skipped_tool),
+    "node_tool_result": ("ToolQueue*Text", "ToolQueue*ToolResult", node_tool_result),
     "decline_tools": ("ToolQueue", "Text", lambda q: "ツール要求を実行せず終了しました（" + q["calls"][0]["name"] + "）"),
     "layout": ("Draft", "Review", review),
     "split": ("Draft", "Draft", split),

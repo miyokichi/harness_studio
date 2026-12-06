@@ -14,7 +14,10 @@ pptx = ["python-pptx"]
 
 [project.scripts]
 harness-studio = "harness_studio.app:main"
-little-agent = "little_agent.cli:main"
+little-agent = "harness_studio.agent.cli:main"
+
+[tool.setuptools]
+include-package-data = false
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -22,4 +25,5 @@ namespaces = false
 
 [tool.setuptools.package-data]
 harness_studio = ["static/*.html", "static/*.css", "static/*.js", "lean/*.lean", "lean-toolchain", "demo_workspace/*.md"]
-little_agent = ["LICENSE", "builtin_skills/*/SKILL.md", "builtin_skills/*/tools.json", "builtin_skills/*/scripts/*.py"]
+"harness_studio.agent" = ["LICENSE"]
+"harness_studio.agent.skills" = ["builtin/*/SKILL.md", "builtin/*/tools.json", "builtin/*/scripts/*.py"]

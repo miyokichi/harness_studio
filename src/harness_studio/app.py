@@ -8,23 +8,25 @@ from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .chat_graph import agent_nodes, chat_graph, open_chat_graph, tool_nodes, validate_cli_graph
-from .chat_types import AGENT_PARAMETER_BINDINGS, STUDIO_TOOLS, agent_options
+from .agent.graphs import agent_nodes, chat_graph, open_chat_graph, tool_nodes, upgrade_skill_selection, validate_cli_graph
+from .agent.workspace import Workspace
 from .cards import tool_request
+from .chat_types import AGENT_PARAMETER_BINDINGS, STUDIO_TOOLS, agent_options
 from .components import COMPONENTS, catalog, model_messages
 from .domain import CHOICES, EFFECTS, OPS, PORT_BASES, SAMPLE, SKILL, SUMS, TYPES
 from .examples import chain, example, upgrade_layout_graphs
 from .execution_views import (CONVERSATION_INPUTS, CONVERSATION_OUTPUTS, TURN_VIEW,
                               conversation_input, conversation_view, run_conversation, run_project)
 from .kernel import Error, TYPE_ALIASES
-from .local_chat import Workspace
 from .model_config import configured_model_server, load_llm_env
 from .python_nodes import compile_script, editable_script
 from .slides import pptx_bytes
 from .store import HUMAN_EFFECTS, KERNEL, Store
 
 PACKAGE_DIR = Path(__file__).resolve().parent
-BUILTIN_PROJECTS = {1: ("PPT レイアウト", example), 2: ("little-agent", chat_graph)}
+PPT_SAMPLE_PROJECT = 1
+CHAT_PROJECT = 2
+BUILTIN_PROJECTS = {PPT_SAMPLE_PROJECT: ("PPT レイアウト", example), CHAT_PROJECT: ("little-agent", chat_graph)}
 TURN_SAMPLE = {"message": "ファイル一覧", "file": "", "history": []}
 SAMPLES = {"Draft": SAMPLE, "Text": "", "Turn": TURN_SAMPLE, "AttachedTurn": dict(TURN_SAMPLE, attachment=""),
            "Message": {"text": ""}, "JSON": {}, "Table": [],
@@ -32,7 +34,7 @@ SAMPLES = {"Draft": SAMPLE, "Text": "", "Turn": TURN_SAMPLE, "AttachedTurn": dic
            "ToolArguments": {}, "ToolRequest": {"name": "list_dir", "arguments": {"path": "."}}}
 
 
-def node_source(kind, key, workspace):
+def node_source(kind, key):
     if kind == "function":
         functions = [OPS[key][2]]
     elif kind == "component":
@@ -41,28 +43,40 @@ def node_source(kind, key, workspace):
         functions = [tool_request.run]
     elif kind == "request" and key in HUMAN_EFFECTS:
         functions = [Store.consume]
-    elif kind == "request" and key == "LLM" and workspace.agent_available:
-        from little_agent.llm import OpenAICompatibleChatClient, complete_text
+    elif kind == "request" and key == "LLM":
+        from .agent.llm import OpenAICompatibleChatClient, complete_text
         functions = [complete_text, OpenAICompatibleChatClient.complete]
-    elif kind == "request" and key in ("Model", "LLM", "LanguageModel", "Recall", "Retain", "Lean"):
+    elif kind == "request" and key in ("Model", "LanguageModel", "Recall", "Retain", "Lean"):
         from .adapters import dispatch, language_model
         functions = [language_model, model_messages] if key == "LanguageModel" else [dispatch]
     elif kind == "request" and key in ("Judge", "CallGraphTool"):
         functions = [KERNEL.interpret.__func__]
     elif kind == "request" and key in EFFECTS:
-        workspace.require_agent()
-        from little_agent.agent import Agent
-        from little_agent.graph import ChatEffects, read_file_text, turn_prompt
-        from little_agent.tools import ReadFileTool
-        from .agent_runtime import agent_command, custom_command
+        from .agent.backend import Agent
+        from .agent.effects import AgentCardEffects
+        from .agent.runtime import agent_command, custom_command
+        from .agent.skills.loader import SkillLoader
+        from .agent.tools import ReadFileTool
+        from .cards.agent import context, memory, model, skills, tools
         methods = {
-            "AgentPrepare": [ChatEffects.prepare, turn_prompt, Agent.prepare_messages, Agent._compose_prompt, Agent._system_prompt],
-            "AgentModel": [ChatEffects.model, Agent.model_step],
-            "AgentToolGate": [ChatEffects.needs_approval], "AgentTool": [ChatEffects.tool, Agent.tool_step],
-            "AgentSkipTool": [ChatEffects.tool], "AgentValidate": [ChatEffects.finish, Agent._structured_result],
+            "AgentPrepare": [AgentCardEffects.prepare_legacy, context.build_messages],
+            "AgentPreview": [context.preview], "AgentSkills": [context.select_skills],
+            "AgentSkillCatalog": [skills.catalog, SkillLoader.catalog],
+            "AgentSkillPrompt": [skills.selection_prompt],
+            "AgentSelectSkills": [skills.select, Agent.model_step],
+            "AgentLoadSkills": [skills.load, SkillLoader.documents],
+            "AgentRecall": [memory.recall], "AgentRemember": [memory.remember],
+            "AgentBuildMessages": [context.build_messages, Agent.prepare_messages,
+                                   Agent._compose_prompt, Agent._system_prompt],
+            "AgentModel": [model.call_model, Agent.model_step],
+            "AgentToolGate": [tools.approval_gate], "AgentTool": [tools.run_tool, AgentCardEffects.finish_tool_legacy],
+            "AgentSkipTool": [AgentCardEffects.finish_tool_legacy], "AgentValidate": [model.validate_answer, Agent._structured_result],
+            "AgentRunTool": [tools.run_tool, Agent.tool_step], "AgentRecordTool": [tools.record_tool],
+            "AgentCheckBudget": [model.check_budget], "AgentToolCatalog": [tools.catalog],
+            "AgentMcpResources": [tools.mcp_resources],
             "AgentBuiltinCommand": [agent_command], "AgentCustomCommand": [custom_command],
-            "ReadFileText": [read_file_text, ReadFileTool.run], "ReadAttachment": [read_file_text, ReadFileTool.run]}
-        functions = methods.get(key, [Workspace.effect, ChatEffects.dispatch])
+            "ReadFileText": [context.read_file_text, ReadFileTool.run], "ReadAttachment": [context.read_attachment, ReadFileTool.run]}
+        functions = methods.get(key, [Workspace.effect, AgentCardEffects.dispatch])
     else:
         raise Error("この処理には表示できる登録関数がありません")
     for fn in functions:
@@ -95,22 +109,35 @@ class App(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         return self.local() and (not origin or origin == "http://" + self.headers["Host"])
 
-    def project_id(self):
-        query = urlsplit(self.path).query
-        project = int(parse_qs(query).get("project", [2 if query == "chat" else 1])[0])
+    @staticmethod
+    def project_deleted(db, project):
+        return db.execute("select 1 from project where id=? and doc is null", (str(project),)).fetchone() is not None
+
+    @classmethod
+    def project_exists(cls, db, project):
         if project in BUILTIN_PROJECTS:
-            return project
-        with self.server.store.transaction() as db:
-            row = db.execute("select 1 from project where id=?", (str(project),)).fetchone()
-        if row is None:
-            raise Error("プロジェクトが見つかりません")
+            return not cls.project_deleted(db, project)
+        return db.execute("select 1 from project where id=? and doc is not null", (str(project),)).fetchone() is not None
+
+    def project_id(self, db, *, open_editor=False):
+        query = parse_qs(urlsplit(self.path).query)
+        if "project" in query:
+            project = int(query["project"][0])
+            if self.project_exists(db, project):
+                return project
+            if not open_editor or not self.project_deleted(db, project):
+                raise Error("プロジェクトが見つかりません")
+        project = next(iter(self.project_titles(db)), None)
+        if project is None and not open_editor:
+            raise Error("プロジェクトを作成してください")
         return project
 
-    def project_titles(self):
-        titles = {i: title for i, (title, _) in BUILTIN_PROJECTS.items()}
-        with self.server.store.transaction() as db:
-            for project, raw in db.execute("select id, doc from project where id>? order by id", (max(BUILTIN_PROJECTS),)):
-                titles[project] = json.loads(raw)["title"]
+    def project_titles(self, db, selected=None):
+        titles = {i: title for i, (title, _) in BUILTIN_PROJECTS.items()
+                  if (i != PPT_SAMPLE_PROJECT or i == selected) and not self.project_deleted(db, i)}
+        for project, raw in db.execute("select id, doc from project where id>? and doc is not null order by id",
+                                       (max(BUILTIN_PROJECTS),)):
+            titles[project] = json.loads(raw)["title"]
         return titles
 
     def create_project(self, title):
@@ -123,27 +150,38 @@ class App(BaseHTTPRequestHandler):
             db.execute("insert into project(id, doc) values (?, ?)", (project, json.dumps(doc)))
         return {"project": project}
 
-    def save_project(self, project, doc):
+    def delete_project(self, project):
         with self.server.store.transaction() as db:
+            if type(project) is not int or not self.project_exists(db, project):
+                raise Error("プロジェクトが見つかりません")
+            # Keep the ID reserved for history links and for deleted built-in projects.
+            db.execute("insert into project(id, doc) values (?, null) on conflict(id) do update set doc=null",
+                       (project,))
+            return {"project": next(iter(self.project_titles(db)), None)}
+
+    def save_project(self, doc):
+        with self.server.store.transaction() as db:
+            project = self.project_id(db)
             if project not in BUILTIN_PROJECTS:
                 raw = db.execute("select doc from project where id=?", (project,)).fetchone()[0]
                 doc = dict(doc, title=json.loads(raw)["title"])
             db.execute("insert into project(id, doc) values (?, ?) on conflict(id) do update set doc=excluded.doc",
                        (project, json.dumps(doc)))
 
-    def graph_doc(self, project):
-        with self.server.store.transaction() as db:
-            row = db.execute("select doc from project where id=?", (project,)).fetchone()
+    def graph_doc(self, db, project):
+        row = db.execute("select doc from project where id=?", (project,)).fetchone()
         doc = json.loads(row[0]) if row else BUILTIN_PROJECTS[project][1]()
-        if project == 2:
+        if project == CHAT_PROJECT:
             open_chat_graph(doc)
             main = doc["graphs"][doc["main"]]
             if (main["in"], main["out"]) == ("Turn", "Text") and not any("view" in g for g in doc["graphs"].values()):
                 main["view"] = dict(TURN_VIEW)
-        if project == 1 and row:
+        if project == PPT_SAMPLE_PROJECT and row:
             upgrade_layout_graphs(doc)
-        if project != 2 and "agent" in doc:
-            doc["agent"] = agent_options(doc["agent"])
+        if project != CHAT_PROJECT:
+            if "agent" in doc:
+                doc["agent"] = agent_options(doc["agent"])
+            upgrade_skill_selection(doc["graphs"])
         return doc
 
     def publication(self, data):
@@ -152,8 +190,7 @@ class App(BaseHTTPRequestHandler):
             raise Error("A2A または MCP を選んでください")
         service = None
         if data.get("doc") is not None:
-            self.server.workspace.require_agent()
-            from .agent_host import publish
+            from .agent.publication import publish
 
             service = publish(self.server.workspace.root, protocol, data["doc"], data.get("model", "local"),
                               self.server.server_port)
@@ -193,12 +230,13 @@ class App(BaseHTTPRequestHandler):
             return self.json({"error": "MCP session not found"}, 404)
         return self.json(None, 202)
 
-    @staticmethod
-    def run_data(run):
+    def run_data(self, run):
         calls = []
         for event in run["state"]["events"]:
             if event["op"] == "AgentModel":
                 messages = event["input"]["messages"]
+            elif event["op"] == "AgentSelectSkills" and event["answer"].get("skill_selection_usage"):
+                messages = event["input"]["skill_selection_messages"]
             elif event["op"] == "LanguageModel":
                 messages = model_messages(event["input"], run["settings"].get("skill", SKILL))
             elif event["op"] == "LLM":
@@ -206,11 +244,17 @@ class App(BaseHTTPRequestHandler):
             else:
                 continue
             calls.append({"graph": event["graph"], "node": event["node"], "messages": messages})
-        return dict(run, project=run_project(run), conversation=run_conversation(run), model_calls=calls)
+        project = run_project(run)
+        with self.server.store.transaction() as db:
+            project_available = project is not None and self.project_exists(db, project)
+        return dict(run, project=project, project_available=project_available,
+                    conversation=run_conversation(run), model_calls=calls)
 
     def start_run(self, data):
         doc = data["doc"]
-        settings = dict(data["settings"], project=self.project_id(), workspace=str(self.server.workspace.root))
+        with self.server.store.transaction() as db:
+            project = self.project_id(db)
+        settings = dict(data["settings"], project=project, workspace=str(self.server.workspace.root))
         settings.pop("chat_turn", None)
         settings.pop("conversation", None)
         if "interaction" in data:
@@ -248,20 +292,21 @@ class App(BaseHTTPRequestHandler):
             return self.json(service.card) if service is not None else self.json({"error": "not found"}, 404)
         if path == "/api/init":
             try:
-                project = self.project_id()
+                with store.transaction() as db:
+                    project = self.project_id(db, open_editor=True)
+                    doc = self.graph_doc(db, project) if project is not None else None
+                    projects = self.project_titles(db, project)
             except ValueError as exc:
                 return self.json({"error": str(exc)}, 400)
-            doc = self.graph_doc(project)
             return self.json({"doc": doc, "project": project,
-                              "projects": self.project_titles(),
+                              "projects": projects,
                               "agent_tools": STUDIO_TOOLS, "agent_defaults": agent_options({}),
                               "agent_parameter_bindings": sorted(AGENT_PARAMETER_BINDINGS),
                               "model_server_configured": configured_model_server(),
-                              "agent_available": self.server.workspace.agent_available,
                               "workspace": str(self.server.workspace.root),
-                              "sample": SAMPLES.get(doc["graphs"][doc["main"]]["in"]), "samples": SAMPLES,
+                              "sample": SAMPLES.get(doc["graphs"][doc["main"]]["in"]) if doc else None, "samples": SAMPLES,
                               "conversation_inputs": CONVERSATION_INPUTS, "conversation_outputs": CONVERSATION_OUTPUTS,
-                              "skill": SKILL, "ops": {k:v[:2] for k,v in OPS.items()},
+                              "ops": {k:v[:2] for k,v in OPS.items()},
                               "components": catalog(),
                               "effects": EFFECTS,"sums":SUMS,"types":list(TYPES)+list(SUMS), "choices": CHOICES,
                               "port_bases": PORT_BASES, "type_aliases": TYPE_ALIASES,
@@ -317,8 +362,7 @@ class App(BaseHTTPRequestHandler):
             elif path == "/api/agent-catalog":
                 result = self.server.workspace.catalog(data["agent"], data.get("connect", False))
             elif path == "/api/agent-models":
-                self.server.workspace.require_agent()
-                from .agent_runtime import studio_config, studio_model_client
+                from .agent.runtime import studio_config, studio_model_client
 
                 config = studio_config(self.server.workspace.root)
                 try:
@@ -329,10 +373,11 @@ class App(BaseHTTPRequestHandler):
             elif path == "/api/tool-node":
                 result = tool_nodes(data["graphs"], data["tool"])
             elif path == "/api/agent-node":
-                self.server.workspace.require_agent()
                 result = agent_nodes(data["graphs"])
             elif path == "/api/projects":
                 return self.json(self.create_project(data.get("title")), 201)
+            elif path == "/api/projects/delete":
+                result = self.delete_project(data.get("project"))
             elif path == "/api/export-graph":
                 doc = data["doc"]
                 result = dict(doc, agent=validate_cli_graph(doc))
@@ -343,7 +388,7 @@ class App(BaseHTTPRequestHandler):
                 KERNEL.component(data["node"])
                 result = {"ok": True}
             elif path == "/api/node-source":
-                result = {"code": node_source(data["source"], data["target"], self.server.workspace)}
+                result = {"code": node_source(data["source"], data["target"])}
             elif path == "/api/node-script":
                 kind, key = data["source"], data["target"]
                 if kind == "function":
@@ -364,7 +409,7 @@ class App(BaseHTTPRequestHandler):
                 for graph in doc["graphs"].values():
                     conversation_view(graph)
                 if path.endswith("save"):
-                    self.save_project(self.project_id(), doc)
+                    self.save_project(doc)
                 result = {"ok": True}
             elif path == "/api/start":
                 result = self.start_run(data)

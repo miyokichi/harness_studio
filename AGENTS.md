@@ -4,7 +4,7 @@
 
 ## 設計と実装の対応
 
-以下の Studio 実装は `src/harness_studio/` にある。同梱のエージェントは `src/little_agent/`、テストは `tests/` にある。
+Studio の実装は `src/harness_studio/` にある。エージェントカードは `cards/agent/`、モデル接続、記憶、Skill、ツール、CLI、A2A・MCP は `agent/`、テストは `tests/` にある。
 
 - kernel.py は型付きグラフの評価器。Apply、Case、Perform、Handle と出口 Return を扱う。Apply はデータとして受け取った手順も検査して実行する。
 - examples.py は編集可能な初期グラフ。domain.py はPPTデモの型・制約・純粋関数。新しい判断方針を試す場合は、まず既存の操作を配線して表現できるか確かめる。

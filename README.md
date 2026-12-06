@@ -17,9 +17,9 @@ uv run harness-studio --open
 
 既定では起動したフォルダの `studio.sqlite3` と `demo_workspace/` を使う。リポジトリ直下から起動すると従来の保存先を使える。既定の作業フォルダがなければ、同梱の `meeting.md` を入れて作成する。
 
-コードは `src/harness_studio/` と `src/little_agent/` に、テストは `tests/` にある。pip を使う場合は `python -m pip install -e .` でインストールし、`python -m harness_studio --open` で起動する。
+pip を使う場合は `python -m pip install -e .` でインストールし、`python -m harness_studio --open` で起動する。
 
-起動するとキャンバスが開く。ヘッダーの「＋ プロジェクト」で名前を入力すると、`Text → Text` の開始グラフを持つ新しいプロジェクトが開く。設計はプロジェクトごとに保存し、ヘッダーのプロジェクト欄で「PPT レイアウト」「little-agent」と作成したプロジェクトを切り替えられる。
+起動すると「little-agent」のキャンバスが開く。ヘッダーの「＋ プロジェクト」で名前を入力すると、`Text → Text` の開始グラフを持つ新しいプロジェクトが開く。設計はプロジェクトごとに保存し、ヘッダーのプロジェクト欄で「little-agent」と作成したプロジェクトを切り替えられる。
 
 グラフを左で選ぶと、そのグラフが「▶ 実行」の対象になる。実行設定の「開始グラフ」は、保存したプロジェクトを次に開いたときの表示と CLI 書き出しの開始点に使う。
 
@@ -29,11 +29,11 @@ uv run harness-studio --open
 
 実行途中で人への要求が発生したら、会話欄の選択肢から同じ実行を再開できる。「実行の詳細」で入力・出力とトレースを確認でき、左の「実行履歴」から会話を再表示できる。
 
-## little_agent とファイルを使う
+## AI エージェントとファイルを使う
 
 プロジェクト欄で「little-agent」を選ぶと、会話表示を設定済みの「チャット」グラフが開く。「▶ 実行」を押し、「＋ 添付」で `meeting.md` を指定して「メモを表示」と送信すると、同梱のメモを原文で表示する。添付なしで送信すると、動作デモが作業フォルダの一覧を取得する。回答の下にある「回答を保存」で保存先を指定できる。同名ファイルがある場合は別名を指定する。
 
-Studio 単体でもこのグラフの編集・検査・保存・CLI 用の書き出しができる。このグラフに含まれる little-agent の処理と、書き出したグラフの CLI 実行には `little_agent` が必要。
+会話グラフの編集・検査・保存・実行と、CLI 用の書き出しには Harness Studio の同梱カードを使う。書き出したグラフも同じパッケージの CLI で実行できる。
 
 自分のフォルダを使うには、起動時に `uv run harness-studio --workspace "C:\work\my-project" --open` と指定する。添付には作業フォルダからの相対パスを入力する。UTF-8のテキストを扱う。
 
@@ -71,7 +71,7 @@ AI エージェントカードの「エージェントへの指示」は、モ�
 
 左の「チャット」グラフでは、添付の読み込みとサブグラフの呼び出しを編集できる。旧形式の通常の `LittleAgent` 呼び出しは開くとサブグラフに展開される。モデル応答と各ツールの結果は SQLite の実行履歴に記録される。「記録を再生」で同じ結果を検証できる。
 
-little_agent は `miyokichi/little_agent` のコミット `c56d8fb3a89ef3cdd6049abdf6db01b5fe872483` をベースに同梱している。Studio はそのプロファイル、モデル接続、Skill ローダー、ツール、メモリ、MCP・A2A の実装を使う。ライセンスは [src/little_agent/LICENSE](src/little_agent/LICENSE)。
+モデル接続、Skill、記憶、ツール、MCP・A2A の実装は、`miyokichi/little_agent` のコミット `c56d8fb3a89ef3cdd6049abdf6db01b5fe872483` をもとに Harness Studio に統合した。ライセンスは [src/harness_studio/agent/LICENSE](src/harness_studio/agent/LICENSE)。
 
 ### ノードの Python スクリプトを編集する
 
@@ -104,7 +104,7 @@ def run(value):
 
 ### ツールを名前で配置する
 
-左の「カード → ツール → little-agent のツールを選ぶ」から、little-agent のツールを名前付きノードとして配置できる。選択欄に組み込みツール、A2A 委譲、永続メモリ、MCP リソース、同梱 Skill のスクリプトツールがあり、引数と確認の要否を確認できる。組み込みは `list_dir`、`read_file`、`write_file`、`append_to_file`、`move_file`、`delete_file`、`search_files`、`run_powershell`、`fetch_url` の9種類。
+左の「カード → ツール → 登録ツールを選ぶ」から、ツールを名前付きノードとして配置できる。選択欄に組み込みツール、A2A 委譲、永続メモリ、MCP リソース、同梱 Skill のスクリプトツールがあり、引数と確認の要否を確認できる。組み込みは `list_dir`、`read_file`、`write_file`、`append_to_file`、`move_file`、`delete_file`、`search_files`、`run_powershell`、`fetch_url` の9種類。
 
 配置したノードは `ToolArguments → Text` のサブグラフ。ダブルクリックで開き、「設定・結果 → 実行設定」の「入力 JSON」に引数を入力して単体でも実行できる。たとえば `read_file` には `{"path":"meeting.md"}` を渡す。使用できるツールはエージェント設定とプロファイルに従い、確認が必要なものは実行前に回答を待つ。
 
@@ -116,7 +116,7 @@ def run(value):
 
 1. プロジェクト欄で「little-agent」を選び、グラフを編集する。
 2. キャンバス上部の「CLI 用に書き出す」で、編集中のグラフを `little-agent.graph.json` としてダウンロードする。
-3. このリポジトリのフォルダで同梱の little-agent CLI を実行する。ファイルのパスはダウンロード先に合わせる。
+3. このリポジトリのフォルダで同梱の CLI を実行する。ファイルのパスはダウンロード先に合わせる。Python から直接起動する場合は `python -m harness_studio.agent` を使う。
 
 ```powershell
 uv run little-agent chat --graph .\little-agent.graph.json
@@ -128,7 +128,7 @@ CLI で入力する各メッセージについて、グラフがプロンプト�
 
 ## 既存のグラフで実験する
 
-プロジェクト欄で「PPT レイアウト」を開く。
+起動中の Studio の URL に `?project=1` を付けて「PPT レイアウト」を開く。既定のポートなら `http://127.0.0.1:8765/?project=1`。
 
 
 1. 左の「ハーネス」で「レイアウト検証 · 規則で判断」のノードを確認して「▶ 実行」。高さが合計7の1枚案を、上限4に収まる2枚に分ける。結果を開くと項目と実行トレースが見える。
@@ -136,7 +136,7 @@ CLI で入力する各メッセージについて、グラフがプロンプト�
 3. 「記録を再生」で外部にアクセスせず、元のグラフの版・入力・回答から同じトレースと結果になることを検査する。
 4. `uv run --extra pptx harness-studio --open` で起動すると、「PPTXを保存」で受理した配置を出力できる。pip で環境を準備する場合は `python -m pip install -e ".[pptx]"` を使う。高さは抽象単位であり、文字描画後のはみ出しは別の検査対象。
 
-「保存」は編集中の設計をSQLiteに記録する。「▶ 実行」時には、使用した設計・入力・Skill・モデルモードをその実行専用に記録する。履歴の実行は設計を編集したあとでも元の版で再開できる。ランタイムの実装ファイルが変更された場合は互換性チェックにより再開・再生を止める。
+「保存」は編集中の設計をSQLiteに記録する。「▶ 実行」時には、開いているグラフと呼び出し先の設計、入力、モデルモードをその実行専用に記録する。履歴の実行は設計を編集したあとでも元の版で再開できる。ランタイムの実装ファイルが変更された場合は互換性チェックにより再開・再生を止める。
 
 ## ハーネスを自分で配線する
 
@@ -207,7 +207,17 @@ PPT の「モデル呼出」は Prompt Template → Language Model → Text Outp
 
 値の3要素は順に入力型、出力型、入力を受け取って結果を返す関数。Studio を再起動すると、「＋ 定義」の解釈で `add_reply_heading` を選べる。定義したノードを little-agent の「LLM · ツール対応」の `answer` 端子と「グラフの出力 · Text」の間に入れると、モデルの最終回答に見出しが付く。
 
-ファイル読み込みや外部サービス呼び出しは `EFFECTS` に `"操作名": ("入力型", "出力型")` の形式で登録する。その操作名を [adapters.py](src/harness_studio/adapters.py) の `dispatch()` で受け取り、出力型に合う値を返す。チャットの作業フォルダを使う処理は [local_chat.py](src/harness_studio/local_chat.py) の `Workspace.effect()` で扱う。再起動後、「＋ 定義」の解釈の「要求」で登録した操作を選べる。
+ファイル読み込みや外部サービス呼び出しは `EFFECTS` に `"操作名": ("入力型", "出力型")` の形式で登録する。その操作名を [adapters.py](src/harness_studio/adapters.py) の `dispatch()` で受け取り、出力型に合う値を返す。チャットの作業フォルダを使う処理は [agent/workspace.py](src/harness_studio/agent/workspace.py) の `Workspace.effect()` で扱う。再起動後、「＋ 定義」の解釈の「要求」で登録した操作を選べる。
+
+## ソース構成
+
+| 場所 | 役割 |
+| --- | --- |
+| [`src/harness_studio/`](src/harness_studio/) | グラフの評価、SQLite への保存、ローカルサーバー |
+| [`src/harness_studio/agent/`](src/harness_studio/agent/) | エージェントのグラフと実行基盤。`llm.py` はモデル通信、`memory/` は記憶、`skills/` は Skill と同梱ライブラリ、`tools/` はツール、`a2a/` と `mcp/` は通信を担当する |
+| [`src/harness_studio/cards/`](src/harness_studio/cards/) | 組み込みカード。`agent/` に文脈、モデル呼び出し、記憶、ツールのカード処理がある |
+| [`src/harness_studio/static/`](src/harness_studio/static/) | ブラウザーのエディター |
+| [`tests/`](tests/) | Studio 単体とエージェント連携のテスト |
 
 ## 固定ランタイム
 
@@ -235,7 +245,7 @@ PPT の「モデル呼出」は Prompt Template → Language Model → Text Outp
 
 ## 任意の接続
 
-- **ローカルLLM**。互換サーバーを起動し、実行設定で「ローカルLLM」を選ぶ。接続先とモデルは [LLMの接続設定](#llmの接続設定) に従って指定する。Language Model は既定で `/chat/completions` を呼び、`.env` に `LLM_API=responses` を設定すると `/responses` を使う。Skillは実行設定の入力欄で編集できる。
+- **ローカルLLM**。互換サーバーを起動し、実行設定で「ローカルLLM」を選ぶ。接続先とモデルは [LLMの接続設定](#llmの接続設定) に従って指定する。Language Model は既定で `/chat/completions` を呼び、`.env` に `LLM_API=responses` を設定すると `/responses` を使う。モデルへの指示文は Prompt Template で編集する。
 - **Hindsight**。「モデル → 人に確認」の先頭ノードの定義を開き、「解釈」でサブグラフの「記憶を参照して判断」を選ぶ。Recallの結果と今回の原稿がモデルの入力に入る。結果を記憶するには、解釈に要求の「結果を記憶」を選んだノードをハーネスの出口の前に配線する。既定は `http://127.0.0.1:8888`、bankは `harness-studio`。`HINDSIGHT_URL`、`HINDSIGHT_BANK`、`HINDSIGHT_API_KEY` で変更できる。
 - **Lean 4**。`src/harness_studio/lean-toolchain` で指定した4.19.0をインストールし、`lean` をPATHへ追加するか `LEAN_BIN` に絶対パスを設定する。「レイアウト検証」の開始ノードの定義を開き、「解釈」で要求の「Lean で検証」を選ぶ。出力端子が「検証結果で分岐」に接続されていることを確かめて実行する。各案の項目と高さをLeanの閉じた式で評価する。グラフの型・接続・効果の検査は固定ランタイムが行う。
 
