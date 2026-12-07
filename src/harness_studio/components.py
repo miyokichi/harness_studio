@@ -6,8 +6,8 @@ import re
 from typing import Callable
 
 from .cards import (
-    chat_input, chat_output, data_operations, human_confirmation, if_else, llm, loop, loop_collect,
-    loop_start, loop_value, message_history, parser, prompt_template, question, structured_output,
+    chat_input, chat_output, data_operations, fields, human_confirmation, if_else, llm, loop, loop_collect,
+    loop_start, loop_value, message_history, parser, prompt_template, question, read_file, structured_output,
     text_input, text_output, type_convert,
 )
 from .cards.common import (
@@ -50,11 +50,12 @@ class Component:
     defaults: dict
     choices: dict
     effect: str | None
+    file_input: bool = False
 
 
-def component(label, input_type, output, run, /, *, choices=None, effect=None, **defaults):
+def component(label, input_type, output, run, /, *, choices=None, effect=None, file_input=False, **defaults):
     outputs = output if isinstance(output, dict) else {"next": output}
-    return Component(label, input_type, outputs, run, defaults, choices or {}, effect)
+    return Component(label, input_type, outputs, run, defaults, choices or {}, effect, file_input)
 
 
 DATA_TYPES = ["Text", "Message", "JSON", "Table"]
@@ -63,6 +64,8 @@ COMPONENTS = {
                            text_input.run, text=None),
     "TextOutput": component("Text Output · テキスト出力", "Message", "Text",
                             text_output.run, text=None),
+    "ReadFileText": component("ファイルの本文を読む", "Text", "Text", read_file.run, file_input=True),
+    "ReadChatAttachment": component("添付ファイルを読む", "Turn", "Turn", read_file.read_attachment, file_input=True),
     "ChatInput": component("Chat Input · 会話入力", "Turn", "$output_type", chat_input.run, output_type="Message",
                            choices={"output_type": ["Message", "Turn"]}),
     "ChatOutput": component("Chat Output · 会話出力", "$input_type", "$output_type", chat_output.run,
@@ -84,6 +87,10 @@ COMPONENTS = {
                                 input_type="JSON", output_type="JSON", operation="select", path=[], keys=[],
                                 fields={}, field="", value=None,
                                 choices={"operation": ["select", "remove", "update", "filter", "get", "map"]}),
+    "GetField": component("フィールドを取り出す", "$input_type", "$output_type", fields.get_value,
+                          input_type="JSON", output_type="JSON", path=[], fallback=None),
+    "SetField": component("フィールドに書き込む", "JSON", "$output_type", fields.set_value,
+                          output_type="JSON", path=[], field="value", value=None, merge=False),
     "IfElse": component("If-Else · 条件分岐", "$input_type",
                         {"true_result": "$input_type", "false_result": "$input_type"}, if_else.run,
                         input_type="Text", operator="equals", match="", path=[], trim=False, case_sensitive=False,
@@ -96,7 +103,8 @@ COMPONENTS = {
     "Loop": component("Loop · 項目に分岐", "LoopState", {"item": "LoopItem", "done": "Table"}, loop.run),
     "LoopValue": component("Loop · 項目を取り出す", "LoopItem", "JSON", loop_value.run),
     "LoopCollect": component("Loop · 結果を集める", "LoopItem*JSON", "LoopState", loop_collect.run),
-    "Question": component("Human Input · 質問と選択肢", "Message", "Question", question.run, actions=["続ける", "停止"]),
+    "Question": component("Human Input · 質問と選択肢", "Message", "Question", question.run,
+                          text=None, actions=["続ける", "停止"]),
     "HumanConfirmation": component("人に確認", "Text", "Text", human_confirmation.run,
                                    effect="HumanInput", text=None, actions=["続ける", "停止"]),
     "LLM": component("LLM", "Text", "Text", llm.run, effect="LLM"),
@@ -104,12 +112,19 @@ COMPONENTS = {
 
 
 STATIC_PARAMETERS = {"input_type", "output_type", "ports", "target"}
+LEGACY_COMPONENTS = {"ReadChatAttachment", "TextInput", "TextOutput", "ChatOutput", "HumanConfirmation",
+                     "Parser", "LoopStart", "Loop", "LoopValue", "LoopCollect"}
+LEGACY_CHOICES = {"DataOperations": {"operation": ["get", "update"]}}
+# Stored graphs can omit output_type and rely on the original Message default.
+INITIAL_COMPONENT_SETTINGS = {"PromptTemplate": {"output_type": "Text"}}
 _NO_ARGUMENT = object()
 
 
 def catalog():
     return {key: {"label": item.label, "input": item.input, "outputs": item.outputs,
                   "defaults": item.defaults, "choices": item.choices, "effect": item.effect,
+                  "initial_settings": INITIAL_COMPONENT_SETTINGS.get(key, {}), "legacy": key in LEGACY_COMPONENTS,
+                  "legacy_choices": LEGACY_CHOICES.get(key, {}),
                   "bindable": [name for name in item.defaults if name not in STATIC_PARAMETERS]}
             for key, item in COMPONENTS.items()}
 
@@ -139,8 +154,9 @@ def resolve(node, known, *, argument=_NO_ARGUMENT):
         if key in item.choices and value not in item.choices[key]:
             raise ValueError(f"{item.label}: invalid choice for {key}")
     if node["component"] == "PromptTemplate":
-        if settings["output_type"] != ("Message" if not settings["target"] else settings["input_type"]):
-            raise ValueError("Prompt Template must return Message or write a field of its input type.")
+        allowed = (settings["input_type"],) if settings["target"] else ("Text", "Message")
+        if settings["output_type"] not in allowed:
+            raise ValueError("Prompt Template must return Text or Message, or write a field of its input type.")
     if "template" in settings:
         template_parts(settings["template"])
     if "path" in settings and any(type(key) not in (str, int) for key in settings["path"]):

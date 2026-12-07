@@ -13,6 +13,10 @@ def component(name, *, settings=None, **edges):
     return dict(node("Apply", "@component", **edges), component=name, settings=settings or {})
 
 
+def service(name, **edges):
+    return dict(node("Apply", "@service", **edges), service=name)
+
+
 def graph(a, b, **nodes):
     return {"in": a, "out": b, "entry": next(iter(nodes)), "nodes": nodes}
 

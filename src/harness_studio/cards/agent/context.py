@@ -3,18 +3,9 @@
 from dataclasses import asdict
 
 from ...agent.messages import Message
-from ...agent.tools import ReadFileTool, ToolContext
+from ...agent.tools import ToolContext
 from ...chat_types import AGENT_SYSTEM_TEMPLATE
-from ...kernel import Error
-
-
-def read_file_text(path, context: ToolContext):
-    if not path:
-        return ""
-    result = ReadFileTool().run(context, path=path)
-    if not result.ok:
-        raise Error(result.content)
-    return result.content
+from ..read_file import read_file_text
 
 
 def read_attachment(turn, context: ToolContext):

@@ -158,6 +158,7 @@ small{display:block;color:var(--dim);font:12px monospace;margin-top:4px}#view{ov
 .component-card{width:208px}
 .component-card .ports{border-top:1px solid var(--line)}
 .node-parameters{display:grid;gap:9px;padding:10px 11px}
+.card-effect{display:block;margin:8px 11px 0;color:var(--node-label);font-size:11px}
 .node-parameters label{gap:4px;margin:0;color:var(--node-label);font-size:11px;line-height:1.4;overflow-wrap:anywhere}
 .parameter-slot{position:relative;min-width:0}
 .parameter-port{position:absolute;left:-22px;top:calc(50% - 10px);display:grid;place-items:center;width:20px;height:20px;padding:0;background:transparent;border:0;border-radius:50%;color:var(--input-port)}

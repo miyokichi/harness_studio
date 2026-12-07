@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from harness_studio.agent.graphs import chat_graph, open_chat_graph, tool_nodes
 from harness_studio.agent.workspace import Workspace
 from harness_studio.app import App
-from harness_studio.examples import chain, node
+from harness_studio.examples import chain, component, node
 from harness_studio.execution_views import TURN_VIEW, conversation_input, run_conversation
 from harness_studio.model_config import LLM_ENV_NAMES, load_llm_env, model_config
 from harness_studio.store import Store
@@ -47,6 +47,26 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(run["state"]["value"], "決定：ローカル実行")
         (self.root / "メモ.md").unlink()
         self.assertEqual(self.store.replay(run["id"])["value"], "決定：ローカル実行")
+
+    def test_chat_attachment_wiring_reuses_the_file_card(self):
+        doc = chat_graph()
+        chat = doc["graphs"]["chat"]
+        call = chat["nodes"]["attachment"]
+        read = doc["graphs"][call["ref"]]
+        self.assertEqual([node.get("component") for node in read["nodes"].values() if "component" in node],
+                         ["GetField", "ReadFileText"])
+        self.assertEqual(chat["nodes"][call["edges"]["next"]]["component"], "SetField")
+        run = self.store.start(doc, {"message": "ファイルの一覧"}, self.settings)
+        self.assertEqual(run["state"]["status"], "done", run["state"].get("error"))
+
+        # Emulate a project saved while the combined attachment card was in use.
+        successor = chat["nodes"].pop(call["edges"]["next"])["edges"]["next"]
+        del doc["graphs"][call["ref"]]
+        chat["nodes"]["attachment"] = dict(component("ReadChatAttachment", next=successor), xy=[20, 50])
+        open_chat_graph(doc)
+        self.assertEqual(chat["nodes"]["attachment"]["xy"], [20, 50])
+        run = self.store.start(doc, {"message": "本文を表示", "file": "メモ.md"}, self.settings)
+        self.assertEqual(run["state"]["value"], "決定：ローカル実行")
 
     def test_edit_legacy_wiring_and_replay(self):
         legacy = chain("Turn", "Text", ("Perform", "ReadAttachment"), ("Perform", "LittleAgent"))
@@ -266,8 +286,8 @@ class ChatTests(unittest.TestCase):
         stock = chat_graph(legacy=True)
         run = self.store.start(stock, {"message": "一覧"}, self.settings)
         open_chat_graph(stock)
-        self.assertEqual(stock["graphs"]["little_agent"]["nodes"]["prepare"]["ref"], "AgentBuildMessages")
-        self.assertEqual(stock["graphs"]["little_agent"]["nodes"]["skills"]["ref"], "AgentSkillCatalog")
+        self.assertEqual(stock["graphs"]["little_agent"]["nodes"]["prepare"]["service"], "AgentBuildMessages")
+        self.assertEqual(stock["graphs"]["little_agent"]["nodes"]["skills"]["service"], "AgentSkillCatalog")
         self.assertEqual(stock["graphs"]["agent_tool"]["out"], "ToolProgress")
         self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
 
@@ -275,7 +295,7 @@ class ChatTests(unittest.TestCase):
         nodes = edited["graphs"]["little_agent"]["nodes"]
         nodes["prompt"]["settings"]["template"] = "Review this: {message}"
         open_chat_graph(edited)
-        self.assertEqual(edited["graphs"]["little_agent"]["nodes"]["prepare"]["ref"], "AgentPrepare")
+        self.assertEqual(edited["graphs"]["little_agent"]["nodes"]["prepare"]["service"], "AgentPrepare")
         self.assertEqual(edited["graphs"]["agent_tool"]["out"], "AfterTool")
 
     def test_agent_card_can_disable_shared_output_schema(self):
@@ -648,8 +668,7 @@ class ChatTests(unittest.TestCase):
             template.unlink()
             self.assertEqual(self.store.replay(run["id"])["value"], run["state"]["value"])
 
-            rules = doc["graphs"][doc["main"]]["nodes"]["prefix"]["rules"]
-            rules[0]["values"] = ["///"]
+            doc["graphs"][doc["main"]]["nodes"]["prefix"]["settings"]["match"] = "///"
             self.assertIn("Unknown command: //help", send("//help")["state"]["value"]["value"])
             doc["agent"]["commands"] = False
             self.assertEqual(send("/help")["state"]["value"]["value"]["message"], "/help")

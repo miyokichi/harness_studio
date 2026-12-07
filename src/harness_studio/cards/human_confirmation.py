@@ -1,5 +1,5 @@
+from .question import run as run_question
+
+
 def run(value, settings):
-    text = settings["text"]
-    if text is None:
-        text = value if isinstance(value, str) else value["text"]
-    return {"text": text, "actions": settings["actions"]}
+    return run_question(value, settings)

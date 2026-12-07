@@ -8,12 +8,13 @@ from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
-from .agent.graphs import agent_nodes, chat_graph, open_chat_graph, tool_nodes, upgrade_skill_selection, validate_cli_graph
+from .agent.graphs import (agent_nodes, chat_graph, open_chat_graph, tool_nodes, upgrade_skill_selection,
+                           use_direct_cards, validate_cli_graph)
 from .agent.workspace import Workspace
-from .cards import tool_request
+from .cards import control, tool_request
 from .chat_types import AGENT_PARAMETER_BINDINGS, STUDIO_TOOLS, agent_options
 from .components import COMPONENTS, catalog, model_messages
-from .domain import CHOICES, EFFECTS, OPS, PORT_BASES, SAMPLE, SKILL, SUMS, TYPES
+from .domain import CHOICES, EFFECTS, LEGACY_SERVICES, OPS, PORT_BASES, SAMPLE, SKILL, SUMS, TYPES
 from .examples import chain, example, upgrade_layout_graphs
 from .execution_views import (CONVERSATION_INPUTS, CONVERSATION_OUTPUTS, TURN_VIEW,
                               conversation_input, conversation_view, run_conversation, run_project)
@@ -35,6 +36,8 @@ SAMPLES = {"Draft": SAMPLE, "Text": "", "Turn": TURN_SAMPLE, "AttachedTurn": dic
 
 
 def node_source(kind, key):
+    if kind == "service":
+        kind = "request"
     if kind == "function":
         functions = [OPS[key][2]]
     elif kind == "component":
@@ -85,6 +88,32 @@ def node_source(kind, key):
             if inspect.isfunction(helper) and helper.__module__ == fn.__module__ and helper not in functions:
                 functions.append(helper)
     return "\n\n".join(inspect.getsource(fn).strip() for fn in functions)
+
+
+def node_script(kind, key=None, *, fields=False):
+    if kind == "function":
+        return editable_script(OPS[key][2])
+    if kind == "component" or (kind == "request" and key == "LLM" and not fields):
+        item = COMPONENTS[key]
+        return editable_script(item.run, component=True, branching="next" not in item.outputs,
+                               request=kind == "request", prepare=kind == "component" and item.effect is not None)
+    if kind == "tool_request":
+        return editable_script(tool_request.run, component=True)
+    if kind == "request" and key in EFFECTS:
+        return editable_script(control.request_input, component=True, request=True)
+    if kind == "service" and key in EFFECTS:
+        return "def prepare(value):\n    return value\n"
+    if kind == "tags":
+        return editable_script(control.select_case, branching=True)
+    if kind == "match_text":
+        return editable_script(control.match_text, component=True, branching=True)
+    if kind == "tag":
+        return editable_script(control.tag_value, component=True)
+    if kind == "exit":
+        return "def run(value):\n    return value\n"
+    if kind in ("each", "graph", "plan"):
+        return "def run(value):\n    return continue_with(value)\n"
+    raise Error("この処理には編集用の登録関数がありません")
 
 
 class App(BaseHTTPRequestHandler):
@@ -182,6 +211,8 @@ class App(BaseHTTPRequestHandler):
             if "agent" in doc:
                 doc["agent"] = agent_options(doc["agent"])
             upgrade_skill_selection(doc["graphs"])
+        if project not in (PPT_SAMPLE_PROJECT, CHAT_PROJECT):
+            use_direct_cards(doc["graphs"], doc.get("node_definitions"))
         return doc
 
     def publication(self, data):
@@ -308,6 +339,7 @@ class App(BaseHTTPRequestHandler):
                               "conversation_inputs": CONVERSATION_INPUTS, "conversation_outputs": CONVERSATION_OUTPUTS,
                               "ops": {k:v[:2] for k,v in OPS.items()},
                               "components": catalog(),
+                              "services": {name: types for name, types in EFFECTS.items() if name not in LEGACY_SERVICES},
                               "effects": EFFECTS,"sums":SUMS,"types":list(TYPES)+list(SUMS), "choices": CHOICES,
                               "port_bases": PORT_BASES, "type_aliases": TYPE_ALIASES,
                               "human_effects": sorted(HUMAN_EFFECTS), "published": self.published_urls()})
@@ -373,8 +405,10 @@ class App(BaseHTTPRequestHandler):
                 result = {"models": models, "default_model": config.model}
             elif path == "/api/tool-node":
                 result = tool_nodes(data["graphs"], data["tool"])
+                use_direct_cards(result["graphs"])
             elif path == "/api/agent-node":
                 result = agent_nodes(data["graphs"])
+                use_direct_cards(result["graphs"])
             elif path == "/api/design-graph":
                 from .agent.runtime import studio_config, studio_model_client
                 from .graph_designer import design_edit, design_graph
@@ -407,17 +441,7 @@ class App(BaseHTTPRequestHandler):
             elif path == "/api/node-source":
                 result = {"code": node_source(data["source"], data["target"])}
             elif path == "/api/node-script":
-                kind, key = data["source"], data["target"]
-                if kind == "function":
-                    result = {"code": editable_script(OPS[key][2])}
-                elif kind == "component" or (kind == "request" and key == "LLM"):
-                    item = COMPONENTS[key]
-                    result = {"code": editable_script(item.run, component=True, branching="next" not in item.outputs,
-                                                      request=item.effect is not None)}
-                elif kind == "tool_request":
-                    result = {"code": editable_script(tool_request.run, component=True)}
-                else:
-                    raise Error("この処理には編集用の登録関数がありません")
+                result = {"code": node_script(data["source"], data.get("target"), fields=bool(data.get("fields")))}
             elif path in ("/api/save", "/api/check"):
                 doc = data["doc"]
                 KERNEL.validate(doc)

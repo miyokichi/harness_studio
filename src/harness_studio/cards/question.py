@@ -1,2 +1,5 @@
 def run(value, settings):
-    return {"text": value["text"], "actions": settings["actions"]}
+    text = settings.get("text")
+    if text is None:
+        text = value if isinstance(value, str) else value["text"]
+    return {"text": text, "actions": settings["actions"]}

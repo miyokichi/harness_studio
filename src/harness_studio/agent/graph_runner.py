@@ -53,7 +53,9 @@ class ChatGraph:
                 pending = state["pending"]
                 if pending["op"] == PYTHON_EFFECT:
                     try:
-                        answer = GRAPH_KERNEL.run_python(self.doc, state, agent.config.workspace)
+                        answer = GRAPH_KERNEL.run_python(self.doc, state, agent.config.workspace,
+                                                         readable_paths=(*agent.config.readable_paths,
+                                                                         *agent.config.writable_paths))
                     except ValueError as exc:
                         raise Error(f"Python: {exc}") from exc
                 else:

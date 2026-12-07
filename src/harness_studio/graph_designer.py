@@ -8,15 +8,16 @@ from . import json_schema
 from .agent.backend import _parse_json
 from .agent.messages import Message, text_content
 from .agent.tools.base import ToolRegistry
-from .components import COMPONENTS, catalog
+from .components import COMPONENTS, INITIAL_COMPONENT_SETTINGS, LEGACY_CHOICES, LEGACY_COMPONENTS, catalog
 from .execution_views import CONVERSATION_OUTPUTS, conversation_view
+from .examples import service
 from .kernel import Error
 from .store import KERNEL
 
 
-REQUEST_CARDS = {
+SERVICE_CARDS = {
     "LanguageModel": ("テキストとシステム指示をモデルに渡す", "Message", "Message"),
-    "ReadFileText": ("作業フォルダのテキストファイルを読む", "Text", "Text"),
+    "HumanInput": ("人の回答を待つ", "Question", "Text"),
 }
 
 NONEMPTY_TEXT = {"type": "string", "minLength": 1}
@@ -126,10 +127,15 @@ def layout_graph(graph, *, require_complete=True):
 
 
 def card_instruction(card, settings):
-    if card in COMPONENTS:
-        return {"op": "Apply", "ref": "@component", "component": card, "settings": settings}
-    if card in REQUEST_CARDS and not settings:
-        return {"op": "Perform", "ref": card}
+    if card in COMPONENTS and card not in LEGACY_COMPONENTS:
+        if any(settings.get(key) in retired for key, retired in LEGACY_CHOICES.get(card, {}).items()):
+            raise Error(f"{card}: この操作は専用のカードで指定してください")
+        initial = INITIAL_COMPONENT_SETTINGS.get(card, {})
+        if card == "PromptTemplate" and settings.get("target"):
+            initial = {"output_type": settings.get("input_type", COMPONENTS[card].defaults["input_type"])}
+        return {"op": "Apply", "ref": "@component", "component": card, "settings": {**initial, **settings}}
+    if card in SERVICE_CARDS and not settings:
+        return service(card)
     if card == "Return" and not settings:
         return {"op": "Return"}
     raise Error(f"{card}: このカードまたは設定は設計チャットで使えません")
@@ -185,9 +191,14 @@ def model_reply(client, model, history, rules, latest, compile_reply):
 
 
 def card_catalog():
-    cards = catalog()
+    cards = {key: value for key, value in catalog().items() if key not in LEGACY_COMPONENTS}
+    for spec in cards.values():
+        retired = spec.pop("legacy_choices")
+        spec.pop("legacy")
+        spec["choices"] = {key: [value for value in values if value not in retired.get(key, [])]
+                           for key, values in spec["choices"].items()}
     cards.update({key: {"label": label, "input": source, "outputs": {"next": target}}
-                  for key, (label, source, target) in REQUEST_CARDS.items()})
+                  for key, (label, source, target) in SERVICE_CARDS.items()})
     cards["Return"] = {"label": "グラフの出力", "input": "the graph's out type", "outputs": {}}
     return json.dumps(cards, ensure_ascii=False)
 
@@ -200,12 +211,14 @@ Return only one JSON object {"message":"brief explanation or question","draft":n
 {"message":"brief explanation","draft":{"title":"graph name","in":"Text","out":"Text",
 "entry":"check","nodes":[
 {"id":"check","card":"IfElse","settings":{"operator":"contains","match":"要確認"},"edges":{"true_result":"ask","false_result":"end"}},
-{"id":"ask","card":"HumanConfirmation","edges":{"next":"end"}},
+{"id":"ask","card":"Question","edges":{"next":"wait"}},
+{"id":"wait","card":"HumanInput","edges":{"next":"end"}},
 {"id":"end","card":"Return"}]}}.
 Use only catalog card IDs and settings. An input value of the graph's in type goes directly to entry.
 Connect every output port using its exact key. A Return has no edges and must accept the graph's out type.
-Use a TypeConvert or DataOperations card when a value needs conversion or field extraction.
-For a prompt with system instructions, PromptTemplate returns Message and LanguageModel accepts and returns Message.
+Use TypeConvert for type conversion and GetField or SetField to read or update a record field.
+PromptTemplate defaults to Text for new cards. Set output_type to Message to send system instructions or connect to a Message input.
+LanguageModel accepts and returns Message.
 Use "view":"conversation" only for a conversational graph with Text, Message or Turn input and a supported text reply.
 For a revision, return the entire revised draft. Keep the IDs of retained cards.
 If a required decision still needs the user or the catalog cannot fulfill the request, explain and use null.
@@ -255,7 +268,8 @@ def edit_graph(program, graph, patch):
         settings = item.get("settings", {})
         if "card" in item:
             card = item["card"]
-            if card not in COMPONENTS and card in program["graphs"] and card != name and not settings:
+            if (card not in COMPONENTS and card in program["graphs"] and card != name and not settings
+                    and not program["graphs"][card].get("internal")):
                 instruction = {"op": "Apply", "ref": card}
             else:
                 instruction = card_instruction(card, settings)
@@ -309,7 +323,7 @@ def describe_graph(program, graph, labels):
     description["nodes"] = {}
     for key, node in graph["nodes"].items():
         info = {part: node[part] for part in (
-            "op", "ref", "component", "settings", "agent_settings", "parameter_bindings", "edges",
+            "op", "ref", "component", "service", "settings", "agent_settings", "parameter_bindings", "edges",
             "effect", "handler", "keep", "save_as", "fields", "tag", "rules", "field", "trim",
         ) if part in node}
         info["label"] = labels.get(key, node.get("component", node.get("ref", node["op"])))
@@ -332,15 +346,18 @@ def design_edit(client, model, history, program, draft=None, labels=None):
     for patch in patches:
         graph = edit_graph(program, graph, patch)
     graphs = {key: {"in": item["in"], "out": item["out"]}
-              for key, item in program["graphs"].items() if key != program["main"]}
+              for key, item in program["graphs"].items() if key != program["main"] and not item.get("internal")}
     rules = """Edit only the current graph of Harness Studio. Reply in the user's language.
 Return one JSON object {"message":"explanation or question","draft":null},
 or {"message":"explanation","draft":{"title":"optional title","entry":"optional node ID","nodes":[
 {"id":"existing_id","settings":{"text":"revised text"},"edges":{"next":"new_alias"}},
-{"id":"new_alias","card":"HumanConfirmation","settings":{"actions":["続ける","停止"]},"edges":{"next":"end"}}
+{"id":"new_alias","card":"Question","settings":{"actions":["続ける","停止"]},"edges":{"next":"wait"}},
+{"id":"wait","card":"HumanInput","edges":{"next":"end"}}
 ]}}. Every property of draft is optional. List only nodes and fields that need changes.
 Preserve the graph's input and output types, graph ID, and the IDs of retained cards.
 Use card only for a new node. For new cards, use a catalog ID or an available subgraph ID.
+Use Question followed by HumanInput to ask a question and wait for a reply.
+New PromptTemplate cards default to Text. Set output_type to Message to send system instructions or connect to a Message input.
 To replace a card, add a new node, rewire its connections, and use {"id":"old","remove":true}.
 Only supply the ports to change, using null to remove an obsolete port. All resulting ports must be connected.
 Use settings for component settings or MatchText rules, field, and trim.

@@ -126,3 +126,5 @@ EFFECTS = {**CHAT_EFFECTS, "LittleAgent": ("AttachedTurn", "Text"), "Judge": ("D
            "LanguageModel": ("Message", "Message"), "HumanInput": ("Question", "Text"),
            "Model": ("Text", "Text"), "Recall": ("Draft", "Text"),
            "Retain": ("Outcome", "Outcome"), "Lean": ("Draft", "Review")}
+LEGACY_SERVICES = {"Judge", "LittleAgent", "ReadFileText", "ReadAttachment", "LLM", "Model",
+                   "AgentSkills", "AgentPrepare", "AgentTool", "AgentSkipTool", "AgentNodeResult", "AgentCommand"}

@@ -11,9 +11,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from harness_studio.adapters import dispatch
+from harness_studio.agent.workspace import Workspace
+from harness_studio.app import node_script
 from harness_studio.components import COMPONENTS
 from harness_studio.domain import OPS, SAMPLE, SKILL, fits
-from harness_studio.examples import component, example, graph, model_policies, node, upgrade_layout_graphs
+from harness_studio.examples import component, example, graph, model_policies, node, service, upgrade_layout_graphs
+from harness_studio.execution_views import conversation_attachment
+from harness_studio.graph_designer import compile_draft
 from harness_studio.kernel import Error
 from harness_studio.python_nodes import compile_script, editable_script, run_script
 from harness_studio.store import Store, KERNEL
@@ -119,6 +123,17 @@ class StudioTests(unittest.TestCase):
         self.assertIn("options.prompt", broken["state"]["error"])
         del prompt["parameter_bindings"]
         self.assertEqual(self.store.start(doc, value, {})["state"]["value"]["text"], "手入力 Aya")
+
+    def test_prompt_template_can_send_plain_text_directly_to_llm(self):
+        flow = compile_draft({"title": "要約", "in": "Text", "out": "Text", "entry": "prompt", "nodes": [
+            {"id": "prompt", "card": "PromptTemplate", "settings": {"input_type": "Text", "template": "要約: {input}"},
+             "edges": {"next": "llm"}},
+            {"id": "llm", "card": "LLM", "edges": {"next": "end"}},
+            {"id": "end", "card": "Return"},
+        ]})
+        doc = {"main": "main", "graphs": {"main": flow}}
+        run = self.store.start(doc, "議事録", {})
+        self.assertEqual(run["state"]["value"], "LLM デモ: 要約: 議事録")
 
     def test_text_cards_use_manual_or_connected_text(self):
         entry = component("TextInput", next="output")
@@ -239,12 +254,13 @@ def check_standalone(server):
         proposal = {"title": "確認フロー", "in": "Text", "out": "Text", "entry": "branch", "nodes": [
             {"id": "branch", "card": "IfElse", "settings": {"operator": "contains", "match": "要確認"},
              "edges": {"true_result": "ask", "false_result": "end"}},
-            {"id": "ask", "card": "HumanConfirmation", "edges": {"next": "end"}},
+            {"id": "ask", "card": "Question", "edges": {"next": "wait"}},
+            {"id": "wait", "card": "HumanInput", "edges": {"next": "end"}},
             {"id": "end", "card": "Return"},
         ]}
         incomplete = dict(proposal, nodes=[dict(proposal["nodes"][0], edges={"true_result": "ask"}), *proposal["nodes"][1:]])
         revised = dict(proposal, nodes=[proposal["nodes"][0],
-            dict(proposal["nodes"][1], settings={"actions": ["承認", "差し戻し"]}), proposal["nodes"][2]])
+            dict(proposal["nodes"][1], settings={"actions": ["承認", "差し戻し"]}), *proposal["nodes"][2:]])
         messages = [{"role": "user", "content": "要確認なら人に確認するグラフを作って"}]
         prior_runs = api("runs")
         with patch("harness_studio.agent.runtime.studio_model_client") as model_factory:
@@ -274,7 +290,7 @@ def check_standalone(server):
         original["nodes"]["n1"]["python"] = "def run(value):\\n    return continue_with(value)\\n"
         edit_messages = [{"role": "user", "content": "もう一方の分岐でも確認して"}]
         first_edit = {"nodes": [{"id": "n1", "edges": {"false_result": "confirm"}},
-                                {"id": "confirm", "card": "HumanConfirmation", "edges": {"next": "n3"}}]}
+                                {"id": "confirm", "card": "Question", "edges": {"next": "n3"}}]}
         followup_edit = {"title": "共通の確認", "nodes": [
             {"id": "n1", "edges": {"true_result": "ai_1"}},
             {"id": "ai_1", "settings": {"actions": ["承認", "停止"]}},
@@ -524,6 +540,63 @@ with patch("harness_studio.app.ThreadingHTTPServer.serve_forever", check_standal
         invalid = store.start(doc, "hello", {})
         self.assertIn("LLM の要求には Text 型", invalid["state"]["error"])
         self.assertEqual(adapter.call_count, 1)
+
+    def test_editable_file_request_uses_configured_field_and_records_the_read(self):
+        (self.path.parent / "memo.txt").write_text("本文", encoding="utf-8")
+        source = node_script("request", "ReadFileText", fields=True).replace("return path", "return path.strip()")
+        reader = dict(node("Perform", "ReadFileText", next="end"), python=source,
+                      fields={"type": "Turn", "from": "file", "to": "attachment"})
+        flow = graph("Turn", "Turn", reader=reader, end=node("Return"))
+        doc = {"main": "main", "graphs": {"main": flow}}
+        value = {"message": "メモを読む", "file": " memo.txt ", "history": []}
+        store = Store(self.path, Workspace(self.path.parent).effect)
+        run = store.start(doc, value, {"workspace": self.tmp.name})
+        self.assertEqual(run["state"]["value"], {**value, "attachment": "本文"})
+        self.assertEqual([event["op"] for event in run["state"]["events"]], ["@python", "ReadFileText"])
+        self.assertEqual(conversation_attachment(run, value["file"]), "本文")
+        (self.path.parent / "memo.txt").write_text("変更後", encoding="utf-8")
+        self.assertEqual(store.replay(run["id"])["value"]["attachment"], "本文")
+
+    def test_field_cards_compose_with_a_file_reader(self):
+        (self.path.parent / "memo.txt").write_text("本文", encoding="utf-8")
+        read = graph("Turn", "Text",
+                     path=component("GetField", settings={"path": ["file"], "output_type": "Text"}, next="read"),
+                     read=component("ReadFileText", next="end"), end=node("Return"))
+        join = component("SetField", settings={"path": ["input"], "field": "attachment", "output_type": "Turn"},
+                         next="end")
+        join["parameter_bindings"] = {"value": ["result"]}
+        main = graph("Turn", "Turn",
+                     read=dict(node("Apply", "read", next="join"), save_as={"input": "input", "result": "result"}),
+                     join=join, end=node("Return"))
+        doc = {"main": "main", "graphs": {"main": main, "read": read}}
+        value = {"message": "メモを読む", "file": "memo.txt", "history": []}
+        run = Store(self.path, Workspace(self.path.parent).effect).start(doc, value, {"workspace": self.tmp.name})
+        self.assertEqual(run["state"]["value"], {**value, "attachment": "本文"})
+        self.assertEqual([event["op"] for event in run["state"]["events"]], ["@python"])
+
+    def test_set_field_can_merge_a_record_from_the_input(self):
+        patch = component("SetField", settings={"path": ["original"], "merge": True}, next="end")
+        patch["parameter_bindings"] = {"value": ["updates"]}
+        doc = {"main": "main", "graphs": {"main": graph("JSON", "JSON", patch=patch, end=node("Return"))}}
+        result = self.store.start(doc, {"original": {"first": 0, "keep": True}, "updates": {"first": 1, "second": 2}}, {})
+        self.assertEqual(result["state"]["value"], {"first": 1, "second": 2, "keep": True})
+
+    def test_direct_service_does_not_use_a_legacy_handler(self):
+        llm = dict(service("LLM", next="end"), python="def prepare(value):\n    return value.upper()\n")
+        doc = {"main": "main", "graphs": {
+            "main": graph("Text", "Text",
+                          call=dict(node("Handle", "body", next="end"), effect="LLM", handler="fallback"),
+                          end=node("Return")),
+            "body": graph("Text", "Text", llm=llm, end=node("Return")),
+            "fallback": graph("Text", "Text", end=node("Return")),
+        }}
+        with self.assertRaisesRegex(Error, "未処理の要求: LLM"):
+            KERNEL.validate(doc, permitted=())
+        adapter = Mock(return_value="模型の応答")
+        store = Store(self.path, adapter)
+        run = store.start(doc, "hello", {})
+        self.assertEqual(run["state"]["value"], "模型の応答")
+        self.assertEqual(adapter.call_args.args[:2], ("LLM", "HELLO"))
 
     def test_each_row_can_resume_and_replay_in_order(self):
         doc = {"main": "loop", "graphs": {

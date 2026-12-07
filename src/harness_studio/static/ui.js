@@ -155,16 +155,17 @@ function typeField(parent, title, types, value, change){
 function typePicker(types,value,change){
   types=types.filter(t=>t===value || !Object.hasOwn(meta.type_aliases,t) || !types.includes(canonicalType(t)));
   const first=[...new Set([...basicTypes.filter(type=>types.includes(type)),value])];
+  const label=type=>["Text","Message"].includes(type)?type:typeName(type);
   const picker=select(first,value,type=>{
     if(type==="@more"){
-      picker.replaceChildren(...[...new Set([...first,...types])].map(t=>new Option(typeName(t),t)));
+      picker.replaceChildren(...[...new Set([...first,...types])].map(t=>new Option(label(t),t)));
       picker.value=value;
       describeOptions();
     }else{
       value=type;
       change(type);
     }
-  },typeName);
+  },label);
   if(types.some(type=>!first.includes(type)))picker.add(new Option("その他の型を表示…","@more"));
   function describeOptions(){
     for(const option of picker.options){
@@ -338,6 +339,17 @@ function isAgentCard(interpretation,graph=g()){
 function isChatInput(interpretation){
   return interpretation.source==="component" && interpretation.target==="ChatInput";
 }
+function cardEffect({source,target}){
+  const service=source==="service" || source==="request";
+  if((source==="component" && target==="HumanConfirmation") ||
+    (service && ["Human","HumanInput","AgentApproveTool"].includes(target)))return "人の回答を待つ";
+  if((service && ["AgentRemember","Retain"].includes(target)) ||
+    (source==="tool_request" && target==="update_workspace_memory") ||
+    (source==="graph" && doc.graphs[target]?.tool==="update_workspace_memory"))return "記憶に書き込む";
+}
+function subgraphAction(interpretation,graph=g()){
+  return isAgentCard(interpretation,graph)?"内部を編集":"サブグラフを開く";
+}
 function definitionFromInstruction(node, graph) {
   const ref = node.ref;
   let interpretation, name = nameOf(ref);
@@ -374,6 +386,10 @@ function definitionFromInstruction(node, graph) {
     case "Apply":
       if(ref==="@plan")interpretation={source:"plan", input:node.arg, output:node.result, needs:node.needs ?? []};
       else if(ref==="@tool_request")interpretation={source:"tool_request", target:node.tool};
+      else if(ref==="@service"){
+        interpretation={source:"service",target:node.service};
+        name=nameOf(node.service);
+      }
       else if(ref==="@component"){
         interpretation={source:"component",target:node.component,settings:node.settings ?? {}};
         name=meta.components[node.component].label;
@@ -397,7 +413,7 @@ function componentPorts(id, settings){
     [port,values.ports?.[port]?.type??type(key)]))};
 }
 function initialComponentSettings(id){
-  return id==="ChatOutput"?{output_type:"Text"}:{};
+  return id==="ChatOutput"?{output_type:"Text"}:{...meta.components[id].initial_settings};
 }
 function editableComponentSettings(id){
   return id==="ChatOutput"?[]:Object.keys(meta.components[id].defaults);
@@ -432,6 +448,10 @@ function resolveDefinition(definition) {
         instruction.fields=i.fields;
         return {instruction,input:i.fields.type,result:i.fields.type,outputs:{next:i.fields.type}};
       }
+      break;
+    case "service":
+      instruction={op:"Apply",ref:"@service",service:i.target};
+      [input,output]=meta.effects[i.target];
       break;
     case "graph":
       instruction=i.effect?{op:"Handle",ref:i.target,effect:i.effect,handler:i.handler}:{op:"Apply",ref:i.target};
@@ -562,7 +582,7 @@ function runtimeDocument({forSave=false,entryGraph=null}={}){
         if((definition.interpretation.source==="graph" || op==="ForEach") &&
            typeof ref==="string" && Object.hasOwn(doc.graphs,ref))names.add(ref);
         if(handler && Object.hasOwn(doc.graphs,handler))names.add(handler);
-        const effect=op==="Perform"?ref:meta.components[component]?.effect;
+        const effect=op==="Perform"?ref:instruction.service ?? meta.components[component]?.effect;
         if(effect==="AgentModel" || effect==="CallGraphTool"){
           for(const toolGraph of graphTools)names.add(toolGraph);
         }
@@ -590,7 +610,7 @@ function sig(node) {
 }
 function acceptsInput(output,node){
   const {interpretation:i,output:mode}=nodeDefinition(node);
-  if(i.source==="component" && ["ChatOutput","HumanConfirmation"].includes(i.target) && mode!=="withInput"){
+  if(i.source==="component" && ["ChatOutput","HumanConfirmation","Question"].includes(i.target) && mode!=="withInput"){
     return connects(output,"Text") || connects(output,"Message");
   }
   return connects(output,sig(node)[0]);
@@ -609,12 +629,13 @@ function openSubgraph(name){
   $("view").focus({preventScroll:true});
 }
 function branchLabel(i, input, key){
+  if(i.source==="component" && i.target==="StructuredOutput")return key==="valid"?"検証成功":"検証失敗";
   if(i.source==="match_text"){
     if(key==="otherwise")return "一致なし";
     const {values}=i.rules.find(rule=>rule.label===key);
     return values.map(value=>value || '""').join("、");
   }
-  const result= i.source==="request"?meta.effects[i.target]?.[1]:
+  const result= ["request","service"].includes(i.source)?meta.effects[i.target]?.[1]:
     i.source==="graph"?doc.graphs[i.target]?.out:i.source==="function"?meta.ops[i.target]?.[1]:input;
   return branchNames[result]?.[key] ?? branchNames[input]?.[key] ?? key;
 }
@@ -659,13 +680,15 @@ function openContextMenu(target, x, y){
   }
   if(card){
     selectNode(card);
-    const node=g().nodes[selected];
+    const id=selected, node=g().nodes[id];
     const i=nodeDefinition(node).interpretation;
+    const port=target.closest("[data-output]")?.dataset.key;
+    if(port && confirmationInsertion(node,port))item("この配線に人に確認を挿入",()=>confirmationDialog(id,port));
     item("ノード設定",()=>showProperties("inspector",true));
     if(isAgentCard(i))item("エージェント設定",()=>agentCardDialog(node));
     item("定義を編集",()=>definitionDialog(node.definition));
     item("Python スクリプトを編集",()=>pythonDialog(node));
-    if(["graph","each"].includes(i.source) && i.target)item("サブグラフを開く",()=>openSubgraph(i.target));
+    if(["graph","each"].includes(i.source) && i.target)item(subgraphAction(i),()=>openSubgraph(i.target));
     if(i.handler)item("ハンドラを開く",()=>openSubgraph(i.handler));
     item("開始点にする",setStartNode);
     item("削除",removeNode,"danger");
@@ -805,7 +828,7 @@ function bindCanvasGestures(view){
 function reportWireMismatch(expected,input){
   const from=canonicalType(expected), to=canonicalType(input);
   if((from==="Text" && to==="Message") || (from==="Message" && to==="Text")){
-    say(`「${from==="Text"?"テキスト入力":"テキスト出力"}」カードを間に入れて接続してください`,true);
+    say(`「Type Convert」で ${from} → ${to} に変換して接続してください`,true);
   }else say(typeName(expected)+" → "+typeName(input)+" は接続できません",true);
 }
 function drawPorts(ports, card, node, signature){
@@ -905,6 +928,11 @@ function draw() {
     const ports=el("div");ports.className="ports";
     if(interpretation.source==="match_text")ports.classList.add("match-ports");
     card.append(head);
+    const effect=cardEffect(interpretation);
+    if(effect){
+      const note=el("small",effect);note.className="card-effect";
+      card.append(note);
+    }
     if(interpretation.source==="component" && editableComponentSettings(interpretation.target).length){
       card.classList.add("component-card");
       card.append(inlineParameters(n,card,()=>{
@@ -946,7 +974,7 @@ function draw() {
         settings.setAttribute("aria-haspopup","dialog");
         card.append(settings);
       }
-      card.append(btn("サブグラフを開く",()=>openSubgraph(interpretation.target),"subgraph-link"));
+      card.append(btn(subgraphAction(interpretation,graph),()=>openSubgraph(interpretation.target),"subgraph-link"));
     }
     area.append(card);
     cardSizes.observe(card);
@@ -985,10 +1013,19 @@ function definitionIds(){
   return Object.keys(doc.node_definitions).sort((a,b)=>
     doc.node_definitions[a].name.localeCompare(doc.node_definitions[b].name,"ja"));
 }
-function compatibleDefinitions(){
+function legacyDefinition(i){
+  if(i.source==="component"){
+    const spec=meta.components[i.target];
+    return spec.legacy || Object.entries(spec.legacy_choices).some(([key,values])=>values.includes(i.settings?.[key]));
+  }
+  return i.source==="request" || i.source==="match_text" ||
+    (i.source==="service" && !Object.hasOwn(meta.services,i.target)) ||
+    (i.source==="graph" && doc.graphs[i.target]?.internal);
+}
+function compatibleDefinitions(currentId){
   return definitionIds().filter(id=>{
     const i=doc.node_definitions[id].interpretation;
-    return i.source!=="exit" || sameType(i.input,g().out);
+    return (id===currentId || !legacyDefinition(i)) && (i.source!=="exit" || sameType(i.input,g().out));
   });
 }
 function outputTypes(outputs){
@@ -1030,14 +1067,17 @@ function catalogDefinitionKey(definition){
   const settings={...meta.components[i.target].defaults,...i.settings};
   return definitionKey({...definition,interpretation:{...i,settings}});
 }
-function placeStockDefinition(definition,options){
+function stockDefinitionId(definition){
   const key=catalogDefinitionKey(definition);
   const id=Object.keys(doc.node_definitions).find(id=>{
     const existing=doc.node_definitions[id];
     return existing.generated!==false && existing.interpretation.source===definition.interpretation.source &&
       catalogDefinitionKey(existing)===key;
   });
-  placeNode(id ?? addDefinition(definition),options);
+  return id ?? addDefinition(definition);
+}
+function placeStockDefinition(definition,options){
+  return placeNode(stockDefinitionId(definition),options);
 }
 function drawCardLibrary(){
   const searchText=text=>text.normalize("NFKC").toLocaleLowerCase("ja");
@@ -1045,7 +1085,8 @@ function drawCardLibrary(){
   const catalogKeys=new Set();
   function definitionItem(definition, place, edit){
     const {input,outputs}=resolveDefinition(definition);
-    return {name:definition.name,signature:cardSignature(definition.interpretation,input,outputTypes(outputs)),place,edit};
+    return {name:definition.name,signature:cardSignature(definition.interpretation,input,outputTypes(outputs)),
+      effect:cardEffect(definition.interpretation),place,edit};
   }
   function builtIn(node){
     const definition=definitionFromInstruction(node,g());
@@ -1053,50 +1094,52 @@ function drawCardLibrary(){
     return definitionItem(definition,()=>placeStockDefinition(definition,{fromLibrary:true}));
   }
   const component=target=>builtIn({op:"Apply",ref:"@component",component:target,settings:initialComponentSettings(target)});
-  const request=(ref, options={})=>builtIn({op:"Perform",ref,...options});
+  const service=(name, options={})=>builtIn({op:"Apply",ref:"@service",service:name,...options});
   const operation=(ref, options={})=>builtIn({op:"Apply",ref,...options});
-  const tool=(name, id)=>({name,signature:"JSON → text",place:()=>toolDialog(id)});
   const branches={branches:true}, keep={keep:true};
+  const graph=g();
+  const agent={name:"AI エージェント",signature:"text → text",place:addLibraryAgent};
   const groups=[
-    ["入力と出力",[...["TextInput","TextOutput","ChatInput","ChatOutput"].map(component),builtIn({op:"Return"})]],
-    ["プロンプト・モデル",["PromptTemplate","LLM"].map(component)],
-    ["データ処理",["DataOperations","TypeConvert","StructuredOutput","MessageHistory"].map(component)],
-    ["フロー制御",[component("IfElse"),builtIn({op:"ForEach",row_python:defaultRowScript}),
-      component("HumanConfirmation")]],
-    ["エージェントの文脈",[operation("text_to_turn"),request("ReadAttachment"),request("AgentPreview",branches),
-      request("AgentSkillCatalog"),request("AgentSkillPrompt"),request("AgentSelectSkills"),request("AgentLoadSkills"),
-      request("AgentRecall"),request("AgentBuildMessages")]],
-    ["エージェントの実行",[request("AgentModel",branches),operation("route_agent_tool",branches),
-      request("AgentToolGate",branches),request("AgentApproveTool",branches),request("AgentRunTool",keep),
-      operation("skipped_tool",keep),operation("make_graph_call"),request("CallGraphTool"),
-      operation("bad_graph_args",keep),operation("node_tool_result"),request("AgentRecordTool",branches),
-      request("AgentCheckBudget",branches)]],
-    ["エージェントの回答",[operation("tool_output"),operation("decline_tools"),request("AgentValidate"),request("AgentRemember")]],
-    ["ツール",[{name:"登録ツールを選ぶ",place:()=>toolDialog()},tool("Skill のひな形を作成","create_skill"),
-      tool("作業フォルダの記憶を更新","update_workspace_memory"),request("AgentToolCatalog"),request("AgentMcpResources")]]
+    ["AIに聞く／任せる",[component("LLM"),...(!graph.ai_agent && !graph.agent_body?[agent]:[]),component("PromptTemplate")]],
+    ["データを加工・検証する",["DataOperations","GetField","SetField","TypeConvert","StructuredOutput","MessageHistory"].map(component)],
+    ["分岐・繰り返す",[component("IfElse"),builtIn({op:"ForEach",row_python:defaultRowScript})]],
+    ["人に確認する",[component("Question"),service("HumanInput"),service("Human")]],
+    ["ツールを呼ぶ",[{name:"登録ツールを選ぶ",place:()=>toolDialog()},
+      service("AgentToolCatalog"),service("AgentMcpResources")]],
+    ["記憶を読む・書く",[service("AgentRecall"),service("AgentRemember"),
+      service("Recall"),service("Retain")]],
+    ["入力と出力",[component("ChatInput"),component("ReadFileText"),builtIn({op:"Return"})]],
   ];
+  const internal=graph.ai_agent || graph.agent_body || graph.in==="ToolQueue" || graph.in==="ToolRequest";
+  const agentParts=[
+    ["エージェント内部 · プロンプトと Skill",[operation("text_to_turn"),service("AgentPreview",branches),
+      service("AgentSkillCatalog"),service("AgentSkillPrompt"),service("AgentSelectSkills"),service("AgentLoadSkills"),
+      service("AgentBuildMessages")]],
+    ["エージェント内部 · モデルとツール",[service("AgentModel",branches),operation("route_agent_tool",branches),
+      service("AgentToolGate",branches),service("AgentApproveTool",branches),service("AgentRunTool",keep),
+      operation("skipped_tool",keep),operation("make_graph_call"),service("CallGraphTool"),
+      operation("bad_graph_args",keep),operation("node_tool_result"),service("AgentRecordTool",branches),
+      service("AgentCheckBudget",branches),operation("tool_output"),operation("decline_tools"),service("AgentValidate")]],
+  ];
+  if(internal)groups.push(...agentParts);
   const subgraphs=Object.keys(doc.graphs)
     .filter(name=>{
       const graph=doc.graphs[name];
-      return name!==current && !graph.ai_agent && !graph.agent_body && !graph.tool;
+      return name!==current && !graph.ai_agent && !graph.agent_body && !graph.tool && !graph.internal;
     })
     .sort((a,b)=>graphName(a).localeCompare(graphName(b),"ja"))
     .map(name=>builtIn({op:"Apply",ref:name}));
-  if(!g().ai_agent){
-    subgraphs.unshift({name:"AI エージェント",signature:"text → text",place:addLibraryAgent});
-  }
-  groups.push(["サブグラフ",subgraphs]);
   const custom=compatibleDefinitions().flatMap(id=>{
     const definition=doc.node_definitions[id];
     if(definition.generated===true ||
        (definition.generated===undefined && catalogKeys.has(catalogDefinitionKey(definition))))return [];
     return [definitionItem(definition,()=>placeNode(id,{fromLibrary:true}),()=>definitionDialog(id))];
   });
-  groups.push(["ノード定義",custom]);
+  groups.push(["作成済みのカード・グラフ",[...custom,...subgraphs]]);
   const library=$("cardLibrary"), sections=[];
   for(const [name,items] of groups){
     const matches=items.filter(item=>{
-      const text=searchText([name,item.name,item.signature].join(" "));
+      const text=searchText([name,item.name,item.signature,item.effect].join(" "));
       return query.every(term=>text.includes(term));
     });
     if(!matches.length)continue;
@@ -1112,7 +1155,8 @@ function drawCardLibrary(){
     for(const item of matches){
       const row=el("div");row.className="library-row";
       const add=btn(item.name,item.place,"library-card");
-      if(item.signature)add.append(el("small",item.signature));
+      const description=[item.signature,item.effect].filter(Boolean).join(" ／ ");
+      if(description)add.append(el("small",description));
       row.append(add);
       if(item.edit){
         const edit=btn("編集",item.edit,"library-edit");
@@ -1166,7 +1210,7 @@ function inspect(){
   const [input,outputs]=sig(n);
   panel.append(el("small","選んだノードの処理と配線を設定します。画面上部の「保存」で記録します。"));
   const process=settingsSection(panel,"処理の設定");
-  field(process,"ノード定義",definitionPicker(compatibleDefinitions(),n.definition,id=>{
+  field(process,"ノード定義",definitionPicker(compatibleDefinitions(n.definition),n.definition,id=>{
     const next=doc.node_definitions[id].interpretation;
     if(next.source!==i.source || next.target!==i.target){
       delete n.agent_settings;
@@ -1186,7 +1230,7 @@ function inspect(){
     btn("Python スクリプトを編集",()=>pythonDialog(n)),
     el("small","選んだノードにだけPythonの処理を追加できます。"));
   if(isAgentCard(i))process.append(btn("エージェント設定",()=>agentCardDialog(n)));
-  if(["graph","each"].includes(i.source) && i.target)process.append(btn("サブグラフを開く",()=>openSubgraph(i.target)));
+  if(["graph","each"].includes(i.source) && i.target)process.append(btn(subgraphAction(i),()=>openSubgraph(i.target)));
   if(i.handler)process.append(btn("ハンドラを開く",()=>openSubgraph(i.handler)));
 
   const wiring=settingsSection(panel,"入出力と接続");
@@ -1217,10 +1261,43 @@ function inspect(){
         return `${definition.name} · ${label}${target}`;
       }));
     if(!ids.length)wiring.append(el("small","この型を受け取るノードがありません。"));
+    if(Object.keys(outputs).length>1 && confirmationInsertion(n,port)){
+      wiring.append(btn(`${label}の配線に人に確認を挿入`,()=>confirmationDialog(selected,port)));
+    }
   }
   const graphActions=settingsSection(panel,"グラフ操作");
   const actions=el("div");actions.className="actions";
   actions.append(btn("開始点にする",setStartNode),btn("削除",removeNode));graphActions.append(actions);
+}
+function confirmationInsertion(source,port){
+  const target=g().nodes[source.edges[port]], type=sig(source)[1][port];
+  if(!target || !type || !(connects(type,"Text") || connects(type,"Message")) || !acceptsInput("Text",target))return null;
+  return {source,port,target:source.edges[port]};
+}
+function confirmationDialog(sourceId,port){
+  const node=g().nodes[sourceId], insert=confirmationInsertion(node,port);
+  if(!insert)return;
+  const question=definitionFromInstruction({op:"Apply",ref:"@component",component:"Question",settings:{}},g());
+  const answer=definitionFromInstruction({op:"Apply",ref:"@service",service:"HumanInput"},g());
+  const from=nodeDefinition(node), target=nodeDefinition(g().nodes[insert.target]);
+  const [input,outputs]=sig(node);
+  const label=key=>key==="next"?"次へ":branchLabel(from.interpretation,input,key);
+  const {area,show}=creator("配線に人に確認を挿入","挿入する");
+  area.append(el("p",`${from.name}（${label(port)}） → ${question.name} → ${answer.name} → ${target.name}`),
+    el("p","人の回答を待ち、選ばれた回答を接続先に渡します。"));
+  const retained=Object.keys(outputs).filter(key=>key!==port);
+  if(retained.length){
+    const list=el("ul");
+    for(const key of retained){
+      const target=g().nodes[node.edges[key]];
+      list.append(el("li",`${label(key)} → ${target?nodeDefinition(target).name:"未接続"}`));
+    }
+    area.append(el("p","そのまま使う分岐"),list);
+  }
+  show(()=>{
+    placeNode([question,answer].map(stockDefinitionId),{fromLibrary:true,insert});
+    say("人に確認を挿入しました");
+  });
 }
 function creator(title, action, {danger=false}={}){
   const box=$("creator"),area=$("fields");
@@ -1323,10 +1400,9 @@ async function pythonDialog(node){
   const definition=nodeDefinition(node);
   const i=definition.interpretation;
   if(i.source==="each" && Object.hasOwn(i,"python") && node.python===undefined)return rowPythonDialog(node);
-  const legacyLLM=i.source==="request" && i.target==="LLM" && !i.fields;
   let initial=node.python, loadError;
-  if(initial===undefined && (["function","component","tool_request"].includes(i.source) || legacyLLM)){
-    try{initial=(await api("node-script",{source:i.source,target:i.target})).code;}
+  if(initial===undefined){
+    try{initial=(await api("node-script",{source:i.source,target:i.target,fields:Boolean(i.fields)})).code;}
     catch(error){loadError="登録コードを読み込めませんでした。"+error.message;}
   }
   initial ??= "def run(value, settings):\n    return continue_with(value)\n";
@@ -1339,8 +1415,11 @@ async function pythonDialog(node){
   }else{
     area.append(el("p","置き換える結果の型 · "+typeName(result ?? input)));
   }
-  if(legacyLLM || (i.source==="component" && meta.components[i.target].effect)){
-    area.append(el("p","request(value) を返すと、その値でカードの要求を実行します。"));
+  if(i.source==="service" || (i.source==="component" && meta.components[i.target].effect)){
+    area.append(el("p","prepare(value) が返した値を、このカードの処理に渡します。run(value) で結果を置き換えることもできます。"));
+  }else if(i.source==="request"){
+    area.append(el("p","request(value) を返すと、その値でカードの要求を実行し、結果を次のノードに渡します。"));
+    if(i.fields)area.append(el("p",`入力元 settings["from"] は「${i.fields.from}」、結果の保存先は「${i.fields.to}」です。`));
   }
   area.append(el("p","continue_with(value) を返すと、その値を入力にして元の処理へ進みます。"));
   const code=pythonField(area,initial);
@@ -1449,8 +1528,7 @@ function interpretationPicker(value, change, expanded=false){
     for(const [target,title] of targets){
       if(!expanded && !(source===value.source && target===value.target)){
         if(["tags","tag","plan","function","match_text"].includes(source))continue;
-        if(source==="component" && ["Parser","LoopStart","Loop","LoopValue","LoopCollect","Question"].includes(target))continue;
-        if(source==="request" && target!=="ReadFileText")continue;
+        if(source==="service")continue;
       }
       const option=el("option",title);
       option.value=String(choices.length);
@@ -1461,18 +1539,24 @@ function interpretationPicker(value, change, expanded=false){
     if(set.children.length)picker.append(set);
   }
   const signatures=(entries,label=nameOf)=>entries.map(([key,[input,output]])=>[key,`${label(key)} · ${dataType(input)} → ${dataType(output)}`]);
-  group("基本コンポーネント","component",Object.entries(meta.components).map(([key,spec])=>{
+  group("基本コンポーネント","component",Object.entries(meta.components).filter(([key,spec])=>
+    !spec.legacy || (value.source==="component" && value.target===key)).map(([key,spec])=>{
     const {input,outputs}=componentPorts(key,initialComponentSettings(key));
     return [key,`${spec.label} · ${cardSignature({source:"component",target:key},input,outputTypes(outputs))}`];
   }));
   group("登録関数","function",signatures(Object.entries(meta.ops)));
   group("繰り返し","each",[[undefined,"各行を処理 · Python 関数"],
     ...rowGraphs().map(key=>[key,"各行を処理 · "+graphName(key)]),["","各行を処理 · 行のグラフを作成"]]);
-  group("要求","request",signatures(Object.entries(meta.effects)));
-  group("サブグラフ","graph",signatures(Object.entries(doc.graphs).map(([key,graph])=>[key,[graph.in,graph.out]]),graphName));
+  const services={...meta.services};
+  if(value.source==="service")services[value.target]=meta.effects[value.target];
+  group("実行カード","service",signatures(Object.entries(services)));
+  if(value.source==="request")group("旧形式","request",signatures([[value.target,meta.effects[value.target]]]));
+  group("サブグラフ","graph",signatures(Object.entries(doc.graphs)
+    .filter(([key,graph])=>!graph.internal || (value.source==="graph" && value.target===key))
+    .map(([key,graph])=>[key,[graph.in,graph.out]]),graphName));
   group("タグ付きの値","tags",Object.entries(meta.sums).map(([key,branches])=>
     [key,`${nameOf(key)} · ${key} → ${outputTypes(branches)}`]));
-  group("制御と値の組み立て","match_text",[[undefined,"文字列で分岐"]]);
+  if(value.source==="match_text")group("旧形式","match_text",[[undefined,"文字列で分岐"]]);
   group("タグを付ける","tag",Object.keys(meta.sums).map(type=>[type,typeName(type)]));
   group("手順","plan",[[undefined,"入力された手順を実行"]]);
   if(value.source==="tool_request")group("ツール","tool_request",[[value.target,`ツール名を付ける · ${value.target}`]]);
@@ -1490,7 +1574,7 @@ const componentSettingLabels={
   target:"テンプレート結果を書き込むフィールド",use_run_skill:"組み込みの判断方針をシステムプロンプトに加える",
   role:"話者（空欄は全員）",mode:"テキスト化の方法",separator:"行の区切り",operation:"操作",
   schema:"JSON Schema",path:"フィールドのパス（JSON 配列）",keys:"対象のキー（JSON 配列）",
-  ports:"各端子から渡すフィールド（type と path）",
+  ports:"各端子から渡すフィールド（type と path）",fallback:"フィールドがないときの値（JSON）",
   fields:"フィールドの設定（JSON オブジェクト）",field:"照合する列",value:"照合する値（JSON）",
   operator:"比較方法",match:"比較する文字列",trim:"前後の空白を除く",case_sensitive:"大文字・小文字を区別する",
   true_result:"一致時に返すテキスト（JSON 文字列、null は元の値）",
@@ -1498,17 +1582,26 @@ const componentSettingLabels={
   actions:"回答の選択肢（JSON 配列）",row_settings:"Pythonの設定（JSON）"
 };
 const primaryParameters={
-  PromptTemplate:["template","system"],
+  PromptTemplate:["template","output_type","system"],
   Parser:["mode","template"],
   DataOperations:["operation"],
+  GetField:["path","output_type"],
+  SetField:["path","merge","field","value","output_type"],
   IfElse:["operator","match"],
   StructuredOutput:["schema"],
-  Question:["actions"],
+  Question:["text","actions"],
   HumanConfirmation:["text","actions"],
   MessageHistory:["role"]
 };
-const componentSettingName=(target,key)=>target==="HumanConfirmation" && key==="text"
-  ? "質問文" : componentSettingLabels[key]??key;
+function componentSettingName(target,key){
+  if(["Question","HumanConfirmation"].includes(target) && key==="text")return "質問文";
+  if(target==="SetField"){
+    const names={field:"単一のフィールド名",path:"書き込み先のパス（空配列は入力全体）",
+      value:"書き込む値（JSON）",merge:"値の各フィールドを書き込む"};
+    if(Object.hasOwn(names,key))return names[key];
+  }
+  return componentSettingLabels[key]??key;
+}
 const invalidSettingJson="設定に合う JSON を入力してください";
 function parseComponentJson(spec,key,raw,inline){
   const value=JSON.parse(raw);
@@ -1523,10 +1616,22 @@ function parseComponentJson(spec,key,raw,inline){
 function isTextParameter(spec,key){
   return key==="text" || typeof spec.defaults[key]==="string";
 }
+function promptOutputPicker(control,settings){
+  const choices=settings.target?[settings.input_type]:["Text","Message"];
+  if(!choices.includes(settings.output_type))settings.output_type=choices[0];
+  const labels={Text:"Text（本文）",Message:"Message（本文とシステム指示）"};
+  control.replaceChildren(...choices.map(type=>new Option(labels[type] ?? typeName(type),type)));
+  control.value=settings.output_type;
+  control.disabled=Boolean(settings.target);
+}
 function componentSettingControl(spec,key,value,update,inline){
   const defaultValue=spec.defaults[key];
   if(spec.choices[key] || key.endsWith("_type")){
-    if(!key.endsWith("_type"))return select(spec.choices[key],value,update,option=>option||"全員");
+    if(!key.endsWith("_type")){
+      const retired=spec.legacy_choices?.[key] ?? [];
+      return select(spec.choices[key].filter(option=>option===value || !retired.includes(option)),
+        value,update,option=>option||"全員");
+    }
     const types=spec.choices[key] ?? [...new Set([...meta.types,
       ...Object.values(doc.graphs).flatMap(graph=>[graph.in,graph.out]),value,
       ...Object.values(doc.node_definitions).flatMap(definition=>{
@@ -1616,7 +1721,7 @@ function parameterIsBound(node,key){
   return Object.hasOwn(node.parameter_bindings ?? {},key);
 }
 function acceptParameterWire(node,id,from,source,port){
-  if(connects(from,sig(node)[0]))return true;
+  if(acceptsInput(from,node))return true;
   const {interpretation:i,output}=nodeDefinition(node);
   // A prompt without a write-back field can format either kind of text input.
   if(i.source!=="component" || i.target!=="PromptTemplate" || i.settings?.target || output==="withInput" ||
@@ -1697,22 +1802,38 @@ function inlineParameters(node,card,updatePorts){
   const rest=Object.keys(defaults).filter(key=>!primary.includes(key));
   const params=el("div");params.className="node-parameters";
   params.onfocusin=()=>selectNode(card);
+  let promptOutput;
+  function storeOverride(key,value){
+    if(JSON.stringify(value)===JSON.stringify(defaults[key])){
+      if(node.parameter_overrides){
+        delete node.parameter_overrides[key];
+        if(!Object.keys(node.parameter_overrides).length)delete node.parameter_overrides;
+      }
+    }else{
+      node.parameter_overrides ??= {};
+      node.parameter_overrides[key]=value;
+    }
+  }
   function add(parent,key){
     const title=componentSettingName(target,key);
     function manual(fieldArea){
-      const control=componentSettingControl(spec,key,values[key],value=>{
+      function update(value){
         parameterDrafts.get(node)?.delete(key);
-        if(JSON.stringify(value)===JSON.stringify(defaults[key])){
-          if(node.parameter_overrides){
-            delete node.parameter_overrides[key];
-            if(!Object.keys(node.parameter_overrides).length)delete node.parameter_overrides;
-          }
-        }else{
-          node.parameter_overrides ??= {};
-          node.parameter_overrides[key]=value;
+        values[key]=value;
+        storeOverride(key,value);
+        if(promptOutput && ["target","input_type","output_type"].includes(key)){
+          promptOutputPicker(promptOutput,values);
+          storeOverride("output_type",values.output_type);
         }
-        if(key.endsWith("_type") || key==="ports")updatePorts();
-      },{
+        if(key.endsWith("_type") || key==="ports" || (promptOutput && key==="target"))updatePorts();
+      }
+      if(target==="PromptTemplate" && key==="output_type"){
+        promptOutput=select([],values[key],update);
+        promptOutputPicker(promptOutput,values);
+        field(fieldArea,title,promptOutput);
+        return;
+      }
+      const control=componentSettingControl(spec,key,values[key],update,{
         raw:parameterDrafts.get(node)?.get(key),
         invalid(raw){
           if(!parameterDrafts.has(node))parameterDrafts.set(node,new Map());
@@ -1748,20 +1869,35 @@ function componentSettings(behavior, interpretation, refresh){
   if(interpretation.target==="DataOperations"){
     behavior.append(el("small",'get は ["名前", 0] のようなパス、map は {"列名": ["参照元"]} のような設定を使います。'));
   }
+  let promptOutput;
   for(const key of editableComponentSettings(interpretation.target)){
     const defaultValue=spec.defaults[key];
     const value=Object.hasOwn(settings,key)?settings[key]:defaultValue, label=componentSettingName(interpretation.target,key);
+    if(interpretation.target==="PromptTemplate" && key==="output_type"){
+      promptOutput=select([],value,next=>{settings.output_type=next;refresh(label);});
+      promptOutputPicker(promptOutput,{...spec.defaults,...settings});
+      field(behavior,label,promptOutput);
+      continue;
+    }
     const control=componentSettingControl(spec,key,value,next=>{
       settings[key]=next;
+      if(promptOutput && key==="target"){
+        const values={...spec.defaults,...settings};
+        promptOutputPicker(promptOutput,values);
+        settings.output_type=values.output_type;
+      }
+      if(interpretation.target==="PromptTemplate" && key==="input_type" && settings.target)settings.output_type=next;
       if(spec.choices[key] || key.endsWith("_type"))refresh(label);
     });
+    if(promptOutput && key==="target")control.onchange=()=>refresh();
     field(behavior,label,control);
   }
 }
 function definitionDialog(id){
   const original=doc.node_definitions[id];
   const draft=original?structuredClone(original):{
-    name:"",interpretation:{source:"component",target:"PromptTemplate",settings:{}},output:"value"
+    name:"",interpretation:{source:"component",target:"PromptTemplate",settings:initialComponentSettings("PromptTemplate")},
+    output:"value"
   };
   const {area,show}=creator(original?"ノード定義を編集":"ノード定義を作成",original?"更新":"作成");
   const name=el("input");name.value=draft.name;
@@ -1794,7 +1930,7 @@ function definitionDialog(id){
       if(value.source==="tag")value.tag=Object.keys(meta.sums[value.target])[0];
       if(value.source==="each" && !name.value.trim())name.value="各行を処理";
       if(value.source==="each" && value.target===undefined)Object.assign(value,{python:defaultRowScript,settings:{}});
-      if(value.source==="request" && meta.sums[meta.effects[value.target][1]])draft.output="branches";
+      if(["request","service"].includes(value.source) && meta.sums[meta.effects[value.target][1]])draft.output="branches";
       if(value.source==="component"){
         value.settings=initialComponentSettings(value.target);
         if(!name.value.trim() || name.value===meta.components[i.target]?.label)name.value=meta.components[value.target].label;
@@ -1843,7 +1979,7 @@ function definitionDialog(id){
         refresh();
       }));
     }
-    if(i.source==="graph"){
+    if(i.source==="graph" && i.effect){
       field(behavior,"処理を委ねる要求",select(["",...Object.keys(meta.effects)],i.effect||"",effect=>{
         if(effect){i.effect=effect;delete i.handler;}
         else{delete i.effect;delete i.handler;}
@@ -1856,7 +1992,7 @@ function definitionDialog(id){
         field(behavior,"ハンドラ",select(["",...handlers],i.handler||"",handler=>{i.handler=handler;}));
       }
     }
-    if(i.source==="plan"){
+    if(i.source==="plan" && i.needs.length){
       const needs=select(Object.keys(meta.effects),"",()=>{});
       needs.multiple=true;
       needs.size=4;
@@ -1893,7 +2029,7 @@ function definitionDialog(id){
       output.append(el("p",`${portName(signature.input,"next")} · ${typeName(signature.outputs.next)}`));
       const keep=el("input");keep.type="checkbox";keep.checked=draft.output==="withInput";
       keep.onchange=()=>{draft.output=keep.checked?"withInput":"value";refresh();};
-      if(["graph","request","component","function"].includes(i.source) && !i.fields){
+      if(["graph","request","service","component","function"].includes(i.source) && !i.fields){
         const named=el("input");named.type="checkbox";named.checked=!!i.save_as;
         named.onchange=()=>{if(named.checked)i.save_as={input:"input",result:"result"};else delete i.save_as;
           draft.output="value";refresh();};
@@ -2011,17 +2147,28 @@ function libraryCardPosition(card){
     }
   }
 }
-function placeNode(definition,{fromLibrary=false}={}){
+function placeNode(definition,{fromLibrary=false,insert=null}={}){
   if(fromLibrary && narrowSidebar.matches)switchSidebar();
-  const key="n"+crypto.randomUUID().slice(0,7);
   const [originX,originY]=canvasOrigin();
-  g().nodes[key]={definition,edges:{},xy:[Math.max(4,-originX/canvasZoom+45),Math.max(4,-originY/canvasZoom+110)]};
+  const definitions=Array.isArray(definition)?definition:[definition];
+  const keys=definitions.map(id=>{
+    const key="n"+crypto.randomUUID().slice(0,7);
+    g().nodes[key]={definition:id,edges:{},xy:[Math.max(4,-originX/canvasZoom+45),Math.max(4,-originY/canvasZoom+110)]};
+    return key;
+  });
+  const [key]=keys;
+  if(insert){
+    keys.forEach((id,index)=>{g().nodes[id].edges.next=keys[index+1] ?? insert.target;});
+    insert.source.edges[insert.port]=key;
+  }
   selected=key;armed=null;draw();
   const card=$("nodes").querySelector(`[data-node="${key}"]`);
   const control=card.querySelector(".node-parameters :is(input,textarea,select)");
   if(fromLibrary){
-    g().nodes[key].xy=libraryCardPosition(card);
-    layoutBoard();
+    for(const id of keys){
+      g().nodes[id].xy=libraryCardPosition($("nodes").querySelector(`[data-node="${id}"]`));
+      layoutBoard();
+    }
     card.scrollIntoView({block:"nearest",inline:"nearest"});
   }
   if(control || fromLibrary){
@@ -2045,13 +2192,13 @@ async function toolDialog(initialTool="list_dir"){
   for(const {group,tools:items} of toolLibrary){
     const choices=el("optgroup");choices.label=group;
     for(const spec of items){
-      if(tools.has(spec.name))continue;
+      if(spec.name==="read_file" || tools.has(spec.name))continue;
       tools.set(spec.name,spec);
       choices.append(new Option(spec.name,spec.name));
     }
-    picker.append(choices);
+    if(choices.children.length)picker.append(choices);
   }
-  picker.value=initialTool;
+  if(tools.has(initialTool))picker.value=initialTool;
   field(area,"ツール",picker);
   area.append(summary);
   function preview(){

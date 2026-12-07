@@ -4,11 +4,37 @@ import re
 
 from ..chat_types import AGENT_SYSTEM_TEMPLATE, CHAT_EFFECTS, agent_options
 from ..domain import EFFECTS, OPS, PORT_BASES, SUMS, TYPES
-from ..examples import chain, component, fold_cases, graph, node, same_instructions
+from ..examples import chain, component, fold_cases, graph, node, same_instructions, service
 from ..kernel import Error, Kernel
 
 
 GRAPH_KERNEL = Kernel(OPS, EFFECTS, TYPES, SUMS, {*CHAT_EFFECTS, "LanguageModel", "LLM"}, PORT_BASES)
+ATTACHMENT_FIELDS = {"type": "Turn", "from": "file", "to": "attachment"}
+
+
+def use_direct_cards(graphs, definitions=None):
+    """Upgrade service calls that do not depend on a legacy handler binding."""
+    nodes = [node for graph in graphs.values() for node in graph["nodes"].values()]
+    scoped = {node["effect"] for node in nodes if node["op"] == "Handle"}
+    scoped.update(effect for node in nodes for effect in node.get("needs", ()))
+    expand_attachment_wiring(graphs, definitions or {}, scoped)
+    for item in nodes:
+        if item["op"] != "Perform" or item.get("ref") in scoped or "python" in item:
+            continue
+        definition = (definitions or {}).get(item.get("definition"))
+        if definition and definition.get("generated") is not True:
+            continue
+        ref = item["ref"]
+        fields = item.get("fields")
+        if ref == "ReadFileText" and fields is None:
+            item.update(op="Apply", ref="@component", component="ReadFileText", settings={})
+        elif fields is None and ref in EFFECTS and ref not in ("Judge", "LittleAgent"):
+            item.update(op="Apply", ref="@service", service=ref)
+    for name, effect in (("tool_catalog", "AgentToolCatalog"), ("mcp_resources", "AgentMcpResources")):
+        existing = graphs.get(name, {})
+        direct = graph("Text", "Text", n0=service(effect, next="n1"), n1=node("Return"))
+        if same_instructions(existing, direct) or same_instructions(existing, chain("Text", "Text", ("Perform", effect))):
+            existing["internal"] = True
 
 
 def expand_skill_selection(nodes, key):
@@ -126,6 +152,43 @@ def unused_name(existing, base):
     return name
 
 
+def expand_attachment_wiring(graphs, definitions, scoped):
+    chat = graphs.get("chat", {})
+    nodes = chat.get("nodes", {})
+    reader = nodes.get("attachment")
+    if reader is None or "next" not in reader["edges"]:
+        return
+    original = {key: value for key, value in reader.items() if key not in ("xy", "definition")}
+    edges = {"next": reader["edges"]["next"]}
+    if original != component("ReadChatAttachment", **edges):
+        legacy = dict(node("Perform", "ReadFileText", **edges), fields=ATTACHMENT_FIELDS)
+        if original != legacy or "ReadFileText" in scoped:
+            return
+    definition = definitions.get(reader.get("definition"))
+    if definition and definition.get("generated") is not True:
+        return
+
+    read = unused_name(graphs, "attachment_body")
+    graphs[read] = dict(graph("Turn", "Text",
+        path=component("GetField", settings={"path": ["file"], "output_type": "Text", "fallback": ""}, next="read"),
+        read=component("ReadFileText", next="end"),
+        end=node("Return")), title="会話の添付パスから本文を読む", internal=True)
+    write = unused_name(nodes, "set_attachment")
+    call = dict(node("Apply", read, next=write), save_as={"input": "turn", "result": "body"})
+    if "xy" in reader:
+        call["xy"] = reader["xy"]
+    assignment = dict(
+        component("SetField", settings={"path": ["turn"], "field": "attachment", "output_type": "Turn"}, **edges),
+        parameter_bindings={"value": ["body"]},
+    )
+    updated = {}
+    for key, item in nodes.items():
+        updated[key] = call if key == "attachment" else item
+        if key == "attachment":
+            updated[write] = assignment
+    chat["nodes"] = updated
+
+
 def add_graph_tool_routing(graphs, dispatch):
     flow = graphs[dispatch]
     nodes = flow["nodes"]
@@ -222,27 +285,24 @@ def tool_nodes(graphs, tool):
 
 
 def command_graph():
-    def match_text(input_type, field, *rules, otherwise, trim=False):
-        return dict(node("MatchText", otherwise=otherwise, **{label: target for label, _, _, target in rules}),
-                    input=input_type, field=field, trim=trim,
-                    rules=[{"label": label, "mode": mode, "values": values}
-                           for label, mode, values, _ in rules])
+    def check_prefix(prefix, match, miss):
+        return component("IfElse", settings={"input_type": "Turn", "path": ["message"], "operator": "starts with",
+                                              "match": prefix, "trim": True, "case_sensitive": True},
+                         true_result=match, false_result=miss)
 
+    commands = ("", "help", "?", "clear", "exit", "quit", "usage", "agent", "agents", "config",
+                "skills", "tools", "mcp", "memory", "remember", "reload")
+    names = "|".join(map(re.escape, commands))
     flow = graph("Turn", "CommandReply",
         mode=node("Perform", "ReadCommandMode", next="enabled"),
         enabled=node("Case", "CommandMode", enabled="prefix", disabled="continue_chat"),
-        prefix=match_text("Turn", "message",
-            ("escaped", "prefix", ["//"], "escape"),
-            ("slash", "prefix", ["/"], "parse"),
-            otherwise="continue_chat", trim=True),
+        prefix=check_prefix("//", "escape", "slash"),
+        slash=check_prefix("/", "parse", "continue_chat"),
         escape=node("Apply", "escape_slash", next="continue_chat"),
         parse=node("Apply", "parse_slash", next="name"),
-        name=match_text("CommandCall", "name",
-            ("help", "exact", ["", "help", "?"], "builtin"),
-            ("conversation", "exact", ["clear", "exit", "quit", "usage"], "builtin"),
-            ("agent", "exact", ["agent", "agents", "config", "skills", "tools", "mcp"], "builtin"),
-            ("memory", "exact", ["memory", "remember", "reload"], "builtin"),
-            otherwise="custom"),
+        name=component("IfElse", settings={"input_type": "CommandCall", "path": ["name"], "operator": "regex",
+                                           "match": rf"\A(?:{names})\Z", "case_sensitive": True},
+                       true_result="builtin", false_result="custom"),
         builtin=node("Perform", "AgentBuiltinCommand", next="end"),
         custom=node("Perform", "AgentCustomCommand", next="found"),
         found=node("Case", "CustomCommand", found="end", missing="unknown"),
@@ -252,24 +312,24 @@ def command_graph():
         end=node("Return"))
     for key, xy in {"mode": [24, 24], "enabled": [244, 24], "prefix": [464, 24],
                     "escape": [684, 24], "continue_chat": [904, 24], "end": [1124, 24],
-                    "parse": [464, 208], "name": [684, 208], "builtin": [904, 184],
-                    "custom": [904, 334], "found": [1124, 334], "unknown": [904, 500],
-                    "reply": [1124, 500]}.items():
+                    "slash": [464, 220], "parse": [684, 220], "name": [904, 220], "builtin": [1124, 185],
+                    "custom": [1124, 378], "found": [1344, 378], "unknown": [1124, 555],
+                    "reply": [1344, 555]}.items():
         flow["nodes"][key]["xy"] = xy
     return dict(flow, title="会話コマンドの分岐")
 
 
-def chat_graph(*, legacy=False):
+def chat_graph(*, legacy=False, direct=True):
     doc = {"main": "chat", "agent": agent_options({}), "graphs": {
         "chat": conversation_graph(),
         "little_agent": legacy_agent_graph("agent_tool") if legacy else agent_graph("agent_tool", demo_preview=True),
         "conversation_commands": command_graph(),
         "agent_tool": tool_graph(legacy=legacy),
-        "call_tool": dict(direct_tool_graph("agent_tool", legacy=legacy), tool_bridge=True),
-        "tool_catalog": chain("Text", "Text", ("Perform", "AgentToolCatalog")),
-        "mcp_resources": chain("Text", "Text", ("Perform", "AgentMcpResources"))}}
+        "call_tool": dict(direct_tool_graph("agent_tool", legacy=legacy), tool_bridge=True)}}
     simplify_chat(doc["graphs"])
     install_ai_agent(doc["graphs"])
+    if direct and not legacy:
+        use_direct_cards(doc["graphs"])
     return doc
 
 
@@ -301,7 +361,7 @@ def simplify_chat(graphs):
             del nodes["input"], nodes["output"]
             nodes["route"]["edges"]["result"] = nodes["learn"]["edges"]["next"] = "end"
             if not custom_reader:
-                nodes["attachment"].update(ref="ReadFileText", fields={"type": "Turn", "from": "file", "to": "attachment"})
+                nodes["attachment"].update(ref="ReadFileText", fields=dict(ATTACHMENT_FIELDS))
         if name == "little_agent":
             flow["in"] = "Turn"
             nodes["prompt"]["settings"] = dict(nodes["prompt"]["settings"], input_type="Turn", output_type="Turn",
@@ -333,7 +393,7 @@ def upgrade_default_graphs(graphs):
     if tool.get("op") != "Perform" or tool.get("ref") != "AgentTool" or "agent_tool" in graphs:
         return
     examples = chat_graph(legacy=True)["graphs"]
-    for name in ("agent_tool", "call_tool", "tool_catalog", "mcp_resources"):
+    for name in ("agent_tool", "call_tool"):
         graphs.setdefault(name, examples[name])
     tool.update(op="Apply", ref="agent_tool")
 
@@ -415,6 +475,7 @@ def open_chat_graph(doc):
     install_ai_agent(graphs)
     upgrade_agent_pipeline(graphs)
     upgrade_skill_selection(graphs)
+    use_direct_cards(graphs, doc.get("node_definitions"))
     return doc
 
 
@@ -428,7 +489,7 @@ def upgrade_agent_pipeline(graphs):
     if any(node.get("ref") == "agent_tool"
            for name, flow in graphs.items() if name not in names for node in flow["nodes"].values()):
         return
-    updated = chat_graph()["graphs"]
+    updated = chat_graph(direct=False)["graphs"]
     for name in names:
         graphs[name].update(updated[name])
 

@@ -1,6 +1,7 @@
 """Bindings between an execution panel and a graph's typed input and output."""
 
 from .kernel import Error
+from .python_nodes import PYTHON_EFFECT
 
 
 CONVERSATION_INPUTS = {"Text": {"message": "入力全体"},
@@ -60,6 +61,31 @@ def run_conversation(run):
     return dict(conversation, reply=output if binding == "value" else output[binding], control=control, usage=usage)
 
 
+def conversation_attachment(run, path):
+    graphs = run["doc"]["graphs"]
+    for event in run["state"]["events"]:
+        op, answer = event["op"], event["answer"]
+        if op == "ReadAttachment" and "attachment" in answer:
+            return answer["attachment"]
+        if op == "ReadFileText" and event["input"] == path:
+            return answer
+        if op not in ("ReadFileText", PYTHON_EFFECT):
+            continue
+        node = graphs.get(event.get("graph"), {}).get("nodes", {}).get(event.get("node"), {})
+        attachment_reader = (node.get("component") == "ReadChatAttachment" or
+                             (node.get("ref") == "ReadFileText" and
+                              node.get("fields") == {"type": "Turn", "from": "file", "to": "attachment"}))
+        if op == PYTHON_EFFECT and node.get("component") == "ReadFileText" and event["input"] == path:
+            if answer.get("mode") == "output":
+                return answer["value"]
+        if not attachment_reader:
+            continue
+        if op == "ReadFileText":
+            return answer
+        if answer.get("mode") == "output" and isinstance(answer["value"], dict) and "attachment" in answer["value"]:
+            return answer["value"]["attachment"]
+
+
 def conversation_input(doc, request, settings, load_run):
     name = doc["main"]
     view = conversation_view(doc["graphs"][name])
@@ -88,13 +114,8 @@ def conversation_input(doc, request, settings, load_run):
             input_entry = {"role": "user", "content": previous["message"]}
             if previous["file"]:
                 input_entry["file"] = previous["file"]
-                for event in parent["state"]["events"]:
-                    if event["op"] == "ReadFileText" and event["input"] == previous["file"]:
-                        input_entry["attachment"] = event["answer"]
-                        break
-                    if event["op"] == "ReadAttachment" and "attachment" in event["answer"]:
-                        input_entry["attachment"] = event["answer"]["attachment"]
-                        break
+                if (attachment := conversation_attachment(parent, previous["file"])) is not None:
+                    input_entry["attachment"] = attachment
             history = [*previous["history"], input_entry, {"role": "assistant", "content": previous["reply"]}]
         if doc.get("agent", {}).get("profile", "") == parent["doc"].get("agent", {}).get("profile", ""):
             profile = control.get("profile") or previous.get("active_profile")

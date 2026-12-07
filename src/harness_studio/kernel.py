@@ -2,12 +2,13 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+from pathlib import Path
 import re
 from typing import Any, Callable
 
-from .cards import tool_request
+from .cards import control, read_file, tool_request
 from .chat_types import AGENT_PARAMETER_BINDINGS, agent_card_call, agent_card_options, graph_tools, valid_graph_tool
-from .components import COMPONENTS, compare_text, parameter_paths, resolve as resolve_component
+from .components import COMPONENTS, parameter_paths, resolve as resolve_component
 from .python_nodes import PYTHON_EFFECT, compile_script, run_script
 
 
@@ -129,6 +130,8 @@ class Kernel:
     def request_effect(node):
         if node["op"] == "Perform":
             return node["ref"]
+        if node["op"] == "Apply" and node.get("ref") == "@service":
+            return node["service"]
         if node["op"] == "Apply" and node.get("ref") == "@component":
             return COMPONENTS[node["component"]].effect
         return None
@@ -204,6 +207,8 @@ class Kernel:
             if not isinstance(n.get("tool"), str) or not n["tool"].strip():
                 raise Error("ツール名を指定してください")
             a, b = "JSON", "ToolRequest"
+        elif op == "Apply" and ref == "@service":
+            a, b = self.effects[n["service"]]
         elif op == "Apply" and ref == "@component":
             _, _, a, outputs = self.component(n)
             if "next" not in outputs:
@@ -272,7 +277,7 @@ class Kernel:
                     for label, target in edges.items():
                         if target not in ports or not self.accepts_input(outputs[label], nodes[target], ports[target][0]):
                             raise Error(f"{name}/{i}.{label}: {outputs[label]} を受ける端子が必要です")
-            # Infer unhandled effects as a least fixed point over graph calls.
+            # A legacy handler can satisfy only calls that use its dynamic scope.
             required = {k: set() for k in graphs}
             node_tools = graph_tools(graphs)
             while True:
@@ -286,11 +291,11 @@ class Kernel:
                                 for target in node_tools.values():
                                     found |= required[target]
                             else:
-                                found.add(effect)
+                                found.add((effect, ref == "@service"))
                         elif op == "Apply" and ref == "@plan":
-                            found.update(n.get("needs", []))
+                            found.update((effect, False) for effect in n.get("needs", []))
                         elif op == "Handle":
-                            found |= required[ref] - {n["effect"]}
+                            found |= required[ref] - {(n["effect"], False)}
                             found |= required[n["handler"]]
                         elif op in ("Apply", "ForEach") and ref not in ("@tool_request", "@component") and ref in graphs:
                             found |= required[ref]
@@ -299,7 +304,8 @@ class Kernel:
                         changed = True
                 if not changed:
                     break
-            missing = required[doc["main"]] - (self.external if permitted is None else set(permitted))
+            missing = {effect for effect, _ in required[doc["main"]]} - (
+                self.external if permitted is None else set(permitted))
             if missing:
                 raise Error(f"未処理の要求: {', '.join(sorted(missing))}")
         except (KeyError, TypeError, AttributeError) as exc:
@@ -328,7 +334,7 @@ class Kernel:
     @staticmethod
     def accepts_text_forms(node):
         return (node["op"] == "Apply" and node.get("ref") == "@component"
-                and node.get("component") in ("ChatOutput", "HumanConfirmation") and not node.get("keep"))
+                and node.get("component") in ("ChatOutput", "HumanConfirmation", "Question") and not node.get("keep"))
 
     def accepts_input(self, output, node, input_type):
         if self.accepts_text_forms(node):
@@ -376,14 +382,26 @@ class Kernel:
         if s["status"] == "waiting" or s["status"] == "dispatching":
             s.update(status="running")
 
-    def run_python(self, doc, s, workspace=None):
+    def run_python(self, doc, s, workspace=None, *, readable_paths=None):
         node = self.current_node(doc, s["programs"], s)
+        value = s["pending"]["input"]
         component, settings = None, node.get("python_settings")
-        if node["op"] == "Apply" and node.get("ref") == "@component":
+        op = node["op"]
+        if op == "Apply" and node.get("ref") == "@component":
             component = {key: node[key] for key in ("component", "settings", "parameter_bindings") if key in node}
-        elif node["op"] == "Apply" and node.get("ref") == "@tool_request":
+            item = COMPONENTS[node["component"]]
+            if item.file_input and ("python" not in node or s.get("python_continued")):
+                context = read_file.file_context(workspace or Path.cwd(), readable_paths)
+                return {"mode": "output", "value": item.run(value, {"files": context})}
+        elif op == "Apply" and node.get("ref") == "@tool_request":
             settings = {"tool": node["tool"]}
-        return run_script(node["python"], s["pending"]["input"], workspace, component=component, settings=settings)
+        elif op == "Perform":
+            settings = {**node.get("fields", {}), **(settings or {})}
+        elif op in ("MatchText", "Tag"):
+            options = {key: node[key] for key in ("field", "trim", "rules", "tag") if key in node}
+            settings = {**options, **(settings or {})}
+        return run_script(node["python"], value, workspace, component=component, settings=settings,
+                          readable_paths=readable_paths)
 
     def reply_python(self, doc, s, node, answer):
         graphs = s["programs"].get(s["bundle"], doc)["graphs"]
@@ -403,6 +421,7 @@ class Kernel:
                 raise Error(f"continue_with に {input_type} 型の値を渡してください")
             s.update(value=value, python_continued=True)
             return
+        s.pop("python_continued", None)
         if branching:
             port = value.get("port") if isinstance(value, dict) else None
             if node.get("branches") and port is None and isinstance(value, dict):
@@ -443,6 +462,10 @@ class Kernel:
             if handled == effect:
                 graph = s["programs"].get(handler_bundle, doc)["graphs"][handler]
                 return EnterGraph(handler_bundle, handler, graph["entry"], scope[:index], argument)
+        return self.service_transition(doc, s, effect, argument)
+
+    def service_transition(self, doc, s, effect, argument):
+        bundle, scope = s["bundle"], s["scope"]
         if effect != "CallGraphTool":
             return AwaitReply(effect, argument)
         graphs = s["programs"].get(bundle, doc)["graphs"]
@@ -459,23 +482,16 @@ class Kernel:
             caller = self.current_node(doc, s["programs"], s["stack"][-1]) if s["stack"] else None
             return ReturnValue(caller)
         if op == "Case":
-            return TakeBranch(node["edges"][value["tag"]], value["value"])
+            port, result = control.select_case(value)
+            return TakeBranch(node["edges"][port], result)
         if op == "MatchText":
-            field = node.get("field")
-            subject = value
-            if field:
-                subject = value.get(field) if isinstance(value, dict) else None
-            if not isinstance(subject, str):
-                raise Error(f"文字列フィールドを取得できません: {field or '入力'}")
-            if node.get("trim"):
-                subject = subject.strip()
-            for rule in node["rules"]:
-                method = "equals" if rule["mode"] == "exact" else "starts with"
-                if any(compare_text(subject, text, method, case_sensitive=True) for text in rule["values"]):
-                    return TakeBranch(node["edges"][rule["label"]], value)
-            return TakeBranch(node["edges"]["otherwise"], value)
+            try:
+                port, result = control.match_text(value, node)
+            except ValueError as exc:
+                raise Error(str(exc)) from exc
+            return TakeBranch(node["edges"][port], result)
         if op == "Tag":
-            return CallFunction("Tag", lambda v: {"tag": node["tag"], "value": v}, ref)
+            return CallFunction("Tag", lambda v: control.tag_value(v, node), ref)
 
         bundle, scope, target = s["bundle"], s["scope"], ref
         program = None
@@ -498,6 +514,8 @@ class Kernel:
             if ref == "@tool_request":
                 return CallFunction(ref, lambda argument: tool_request.run(argument, {"tool": node["tool"]}),
                                     "ToolRequest")
+            if ref == "@service":
+                return self.service_transition(doc, s, node["service"], value)
             if ref == "@component":
                 item, settings, _, outputs = self.component(node)
 
@@ -524,10 +542,10 @@ class Kernel:
                 self.validate(program, self.external | set(node.get("needs", [])), allow_python=False)
                 bundle, target = digest(program), program["main"]
         elif op == "Perform":
-            if "fields" in node:
-                value = value.get(node["fields"]["from"], "")
-                if not isinstance(value, str):
-                    raise Error("入力元フィールドにテキストが必要です")
+            try:
+                value = control.request_input(value, node.get("fields", {}))
+            except ValueError as exc:
+                raise Error(str(exc)) from exc
             return self.request_transition(doc, s, ref, value)
         elif op == "Handle":
             scope = scope + [[node["effect"], node["handler"], bundle]]
@@ -595,7 +613,10 @@ class Kernel:
                 raise Error("実行ステップまたは呼び出し深さの上限に達しました")
             s["trace"].append([s["graph"], s["pc"]])
             if "prepared_request" in s:
-                transition = self.request_transition(doc, s, self.request_effect(node), s.pop("prepared_request"))
+                dispatch = self.service_transition if node.get("ref") == "@service" else self.request_transition
+                transition = dispatch(doc, s, self.request_effect(node), s.pop("prepared_request"))
+            elif node.get("ref") == "@component" and COMPONENTS[node["component"]].file_input:
+                transition = AwaitReply(PYTHON_EFFECT, s["value"])
             elif "python" in node and not s.pop("python_continued", False):
                 transition = AwaitReply(PYTHON_EFFECT, s["value"])
             else:
